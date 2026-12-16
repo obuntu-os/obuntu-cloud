@@ -53,3 +53,8 @@ crons = ["17 */6 * * *"]                  # re-sign policies that are about to e
 # [[migrations]]
 # tag = "v1"
 # new_sqlite_classes = ["TenantGuard"]
+
+# Optional R2 bucket for immutable signed compliance evidence archives (`wrangler r2 bucket create obuntu-evidence`):
+# [[r2_buckets]]
+# binding = "EVIDENCE_BUCKET"
+# bucket_name = "obuntu-evidence"

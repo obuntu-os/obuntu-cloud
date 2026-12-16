@@ -7,6 +7,7 @@ import { matrix, normaliseRole, require_, ROLES, type Cap } from "./roles.ts";
 import { audit, groupsOf, iso, json, NAME_RE, parseJsonCol, readJson, RING_RE, str } from "./util.ts";
 import { loadTenant, publishByo, publishService } from "./policy.ts";
 import { complianceReport, toCsv } from "./compliance.ts";
+import { createArchive, deleteArchive, getArchive, listArchives, signByoArchive } from "./archive.ts";
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
@@ -248,6 +249,61 @@ export async function compliance(ctx: Ctx, req: Request): Promise<Response> {
   if (url.searchParams.get("format") === "csv")
     return new Response(toCsv(rep), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": "attachment; filename=\"obuntu-compliance.csv\"", "cache-control": "no-store" } });
   return json(rep);
+}
+
+export async function archiveCompliance(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "compliance.archive");
+  const b = await readJson(req, 16 * 1024);
+  return json(await createArchive(ctx, a.tenantId, a.label, b), 201);
+}
+
+export async function listComplianceArchives(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "compliance.read");
+  return json(await listArchives(ctx, a.tenantId));
+}
+
+export async function getComplianceArchive(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "compliance.read");
+  const got = await getArchive(ctx, a.tenantId, id);
+  const part = new URL(req.url).searchParams.get("part");
+  if (part === "signature") {
+    if (!got.signature) throw new HttpError(404, "unsigned_archive", "this archive does not have a signature yet");
+    return new Response(got.signature, {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "content-disposition": `attachment; filename="obuntu-evidence-${id}.json.minisig"`,
+        "cache-control": "no-store",
+      },
+    });
+  }
+  if (part === "report") {
+    return new Response(got.raw, {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": `attachment; filename="obuntu-evidence-${id}.json"`,
+        "x-obuntu-sha256": got.meta.sha256,
+        "cache-control": "no-store",
+      },
+    });
+  }
+  return json({
+    ...got.meta,
+    signature: got.signature,
+    signing_pubkey: got.signing_pubkey,
+    fingerprint: got.fingerprint,
+    report: JSON.parse(got.raw),
+  });
+}
+
+export async function signComplianceArchive(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "compliance.archive");
+  const b = await readJson(req, 16 * 1024);
+  return json(await signByoArchive(ctx, a.tenantId, id, a.label, b.signature));
+}
+
+export async function deleteComplianceArchive(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "compliance.archive");
+  return json(await deleteArchive(ctx, a.tenantId, id, a.label));
 }
 
 export async function auditLog(ctx: Ctx, req: Request): Promise<Response> {

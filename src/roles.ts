@@ -11,14 +11,14 @@ import { HttpError, type Role } from "./types.ts";
 export const ROLES: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 
 export type Cap =
-  | "tenant.read" | "devices.read" | "compliance.read" | "audit.read" | "policy.read" | "admins.read"
+  | "tenant.read" | "devices.read" | "compliance.read" | "compliance.archive" | "audit.read" | "policy.read" | "admins.read"
   | "joincode.create" | "device.lock" | "device.wipe_request" | "device.update" | "device.revoke"
   | "policy.publish" | "rings.set" | "admins.manage" | "tenant.manage";
 
 const ALL: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 const OA: Role[] = ["owner", "admin"];
 export const CAPS: Record<Cap, Role[]> = {
-  "tenant.read": ALL, "devices.read": ALL, "compliance.read": ALL,
+  "tenant.read": ALL, "devices.read": ALL, "compliance.read": ALL, "compliance.archive": OA,
   "audit.read": ["owner", "admin", "auditor"], "policy.read": ["owner", "admin", "auditor"],
   "admins.read": ["owner", "admin", "auditor"],
   "joincode.create": ["owner", "admin", "helpdesk"], "device.lock": ["owner", "admin", "helpdesk"],
