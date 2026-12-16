@@ -13,7 +13,7 @@ export const ROLES: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 export type Cap =
   | "tenant.read" | "devices.read" | "compliance.read" | "audit.read" | "policy.read" | "admins.read"
   | "joincode.create" | "device.lock" | "device.wipe_request" | "device.update" | "device.revoke"
-  | "policy.publish" | "rings.set" | "admins.manage";
+  | "policy.publish" | "rings.set" | "admins.manage" | "tenant.manage";
 
 const ALL: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 const OA: Role[] = ["owner", "admin"];
@@ -23,7 +23,7 @@ export const CAPS: Record<Cap, Role[]> = {
   "admins.read": ["owner", "admin", "auditor"],
   "joincode.create": ["owner", "admin", "helpdesk"], "device.lock": ["owner", "admin", "helpdesk"],
   "device.wipe_request": OA, "device.update": OA, "device.revoke": OA,
-  "policy.publish": OA, "rings.set": OA, "admins.manage": ["owner"],
+  "policy.publish": OA, "rings.set": OA, "admins.manage": ["owner"], "tenant.manage": ["owner"],
 };
 
 /** "viewer" is the pre-roles name for read-only: it is an auditor. */
@@ -37,7 +37,7 @@ export const can = (role: Role, cap: Cap): boolean => CAPS[cap].includes(role);
 export function require_(role: Role, cap: Cap): void {
   if (can(role, cap)) return;
   // Keep the old codes the API already returned so clients do not break.
-  throw new HttpError(403, cap === "admins.manage" ? "owner_only" : role === "auditor" ? "read_only" : "forbidden",
+  throw new HttpError(403, cap === "admins.manage" || cap === "tenant.manage" ? "owner_only" : role === "auditor" ? "read_only" : "forbidden",
     `the ${role} role cannot do this (${cap})`);
 }
 

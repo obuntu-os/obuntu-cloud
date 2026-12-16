@@ -1,6 +1,7 @@
 // Compliance / evidence export: what each device last reported, grouped by the five Cyber
 // Essentials control themes. It is EVIDENCE INPUT for an assessor, not a certification.
 import type { Ctx } from "./types.ts";
+import { tenantDbById } from "./tenancy.ts";
 import { iso, parseJsonCol } from "./util.ts";
 
 // obuntu-diag check id -> Cyber Essentials control theme
@@ -15,9 +16,9 @@ export const CONTROLS: Record<string, string[]> = {
 type Verdict = "pass" | "fail" | "unknown";
 
 export async function complianceReport(ctx: Ctx, tenantId: string, staleHours: number) {
-  const { results } = await ctx.env.DB.prepare("SELECT * FROM devices WHERE tenant_id=? ORDER BY hostname LIMIT 5000").bind(tenantId).all();
-  const t = await ctx.env.DB.prepare("SELECT name FROM tenants WHERE id=?").bind(tenantId).first<{ name: string }>();
-  const latest = await ctx.env.DB.prepare("SELECT MAX(serial) AS m FROM policies WHERE tenant_id=?").bind(tenantId).first<{ m: number | null }>();
+  const { db, tenant: t } = await tenantDbById(ctx, tenantId);
+  const { results } = await db.prepare("SELECT * FROM devices WHERE tenant_id=? ORDER BY hostname LIMIT 5000").bind(tenantId).all();
+  const latest = await db.prepare("SELECT MAX(serial) AS m FROM policies WHERE tenant_id=?").bind(tenantId).first<{ m: number | null }>();
   const devices = results.map((r) => {
     const ck = parseJsonCol<{ checks?: { id: string; pass: boolean }[]; ce_status?: string; security_updates_pending?: number | null;
       updates_pending?: number | null; policy_serial?: number | null; policy_stale?: boolean | null; os_version?: string | null }>(r.last_checkin, {});

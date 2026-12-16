@@ -2,7 +2,8 @@
 // check-in (inventory + security checks, no personal data), leave.
 import { ed25519Verify, minisignFingerprint, normaliseCode, randomId, sha256hex, unb64, utf8 } from "./crypto.ts";
 import { checkRateLimit, consumeNonce } from "./guard.ts";
-import { HttpError, type Ctx } from "./types.ts";
+import { tenantDb } from "./tenancy.ts";
+import { HttpError, type Ctx, type D1Like } from "./types.ts";
 import { audit, HOST_RE, json, parseJsonCol, readJson, str } from "./util.ts";
 import { loadTenant, selectPolicy, type DeviceRow } from "./policy.ts";
 
@@ -36,16 +37,19 @@ export async function enrol(ctx: Ctx, req: Request): Promise<Response> {
     .bind(ctx.now, deviceId, hash, ctx.now).first<{ tenant_id: string; ring: string; groups: string }>();
   if (!claimed) throw new HttpError(403, "invalid_code");        // wrong, used and expired look the same
   const t = await loadTenant(ctx, claimed.tenant_id);
-  await ctx.env.DB.prepare("INSERT INTO devices (id, tenant_id, hostname, pubkey, ring, groups, enrolled_at) VALUES (?,?,?,?,?,?,?)")
+  const db = await tenantDb(ctx, t);
+  await db.prepare("INSERT INTO devices (id, tenant_id, hostname, pubkey, ring, groups, enrolled_at) VALUES (?,?,?,?,?,?,?)")
     .bind(deviceId, t.id, hostname, pubB64, claimed.ring, claimed.groups, ctx.now).run();
-  await audit(ctx, t.id, `device:${deviceId}`, "device.enrol", hostname);
+  await ctx.env.DB.prepare("INSERT OR REPLACE INTO device_routes (device_id, tenant_id) VALUES (?,?)")
+    .bind(deviceId, t.id).run();
+  await audit(ctx, t.id, `device:${deviceId}`, "device.enrol", hostname, db);
   return json({
     device_id: deviceId, org: t.name, tenant_pubkey: t.signing_pub, fingerprint: await minisignFingerprint(t.signing_pub),
     ring: claimed.ring, groups: parseJsonCol(claimed.groups, []), interval_seconds: INTERVAL_SECONDS,
   }, 201);
 }
 
-export interface AuthedDevice extends DeviceRow { pubkey: string; status: string }
+export interface AuthedDevice extends DeviceRow { pubkey: string; status: string; db: D1Like }
 
 /** Verify the Ed25519 signature on a device request, its freshness and its nonce. */
 export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promise<AuthedDevice> {
@@ -53,8 +57,13 @@ export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promi
   const deviceId = h("x-obuntu-device"), ts = h("x-obuntu-timestamp"), nonce = h("x-obuntu-nonce"), sig = h("x-obuntu-signature");
   if (!/^[0-9a-f]{32}$/.test(deviceId) || !/^\d{13}$/.test(ts) || !/^[A-Za-z0-9_-]{8,64}$/.test(nonce) || !sig)
     throw new HttpError(401, "unauthenticated");
-  const d = await ctx.env.DB.prepare("SELECT id, tenant_id, hostname, ring, groups, pubkey, status FROM devices WHERE id=?")
-    .bind(deviceId).first<AuthedDevice>();
+  const route = (await ctx.env.DB.prepare("SELECT tenant_id FROM device_routes WHERE device_id=?").bind(deviceId).first<{ tenant_id: string }>()) ??
+    (await ctx.env.DB.prepare("SELECT tenant_id FROM devices WHERE id=?").bind(deviceId).first<{ tenant_id: string }>());
+  if (!route) throw new HttpError(401, "unauthenticated");
+  const t = await loadTenant(ctx, route.tenant_id);
+  const db = await tenantDb(ctx, t);
+  const d = await db.prepare("SELECT id, tenant_id, hostname, ring, groups, pubkey, status FROM devices WHERE id=? AND tenant_id=?")
+    .bind(deviceId, t.id).first<Omit<AuthedDevice, "db">>();
   if (!d) throw new HttpError(401, "unauthenticated");
   if (Math.abs(Number(ts) - ctx.now) > SKEW_MS) throw new HttpError(401, "clock_skew", "device clock is more than 5 minutes off");
   const url = new URL(req.url);
@@ -63,15 +72,15 @@ export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promi
   try { sigBytes = unb64(sig); } catch { throw new HttpError(401, "unauthenticated"); }
   if (!(await ed25519Verify(unb64(d.pubkey), sigBytes, utf8(msg)))) throw new HttpError(401, "unauthenticated");
   if (d.status !== "active") throw new HttpError(401, "device_revoked", "this device was removed by an administrator");
-  await consumeNonce(ctx, d.tenant_id, deviceId, nonce, Number(ts), 2 * SKEW_MS);
-  return d;
+  await consumeNonce(ctx, d.tenant_id, deviceId, nonce, Number(ts), 2 * SKEW_MS, { db, jurisdiction: t.jurisdiction });
+  return { ...d, db };
 }
 
 export async function policyFor(ctx: Ctx, req: Request): Promise<Response> {
   const d = await authDevice(ctx, req, "");
   const have = Number(new URL(req.url).searchParams.get("have") ?? 0);
   if (!Number.isInteger(have) || have < 0) throw new HttpError(400, "bad_field", "have");
-  await ctx.env.DB.prepare("UPDATE devices SET last_seen=? WHERE id=?").bind(ctx.now, d.id).run();
+  await d.db.prepare("UPDATE devices SET last_seen=? WHERE id=?").bind(ctx.now, d.id).run();
   const p = await selectPolicy(ctx, await loadTenant(ctx, d.tenant_id), d, have);
   return p ? json(p) : new Response(null, { status: 204 });
 }
@@ -103,19 +112,19 @@ export async function checkin(ctx: Ctx, req: Request): Promise<Response> {
   try { b = raw ? JSON.parse(raw) : {}; } catch { throw new HttpError(400, "bad_json"); }
   if (!b || typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "bad_json");
   const clean = sanitiseCheckin(b);
-  await ctx.env.DB.prepare("UPDATE devices SET last_seen=?, last_checkin=? WHERE id=?").bind(ctx.now, JSON.stringify(clean), d.id).run();
+  await d.db.prepare("UPDATE devices SET last_seen=?, last_checkin=? WHERE id=?").bind(ctx.now, JSON.stringify(clean), d.id).run();
   const acks = Array.isArray(b.ack) ? b.ack.filter((x) => typeof x === "string" && /^[0-9a-f]{32}$/.test(x)).slice(0, 20) : [];
   for (const a of acks)
-    await ctx.env.DB.prepare("UPDATE device_actions SET acked_at=? WHERE id=? AND device_id=? AND tenant_id=? AND acked_at IS NULL")
+    await d.db.prepare("UPDATE device_actions SET acked_at=? WHERE id=? AND device_id=? AND tenant_id=? AND acked_at IS NULL")
       .bind(ctx.now, a, d.id, d.tenant_id).run();
-  const { results } = await ctx.env.DB.prepare("SELECT id, kind FROM device_actions WHERE device_id=? AND tenant_id=? AND acked_at IS NULL ORDER BY requested_at LIMIT 10")
+  const { results } = await d.db.prepare("SELECT id, kind FROM device_actions WHERE device_id=? AND tenant_id=? AND acked_at IS NULL ORDER BY requested_at LIMIT 10")
     .bind(d.id, d.tenant_id).all<{ id: string; kind: string }>();
   return json({ ok: true, actions: results, interval_seconds: INTERVAL_SECONDS, server_time: ctx.now });
 }
 
 export async function leave(ctx: Ctx, req: Request): Promise<Response> {
   const d = await authDevice(ctx, req, await req.text());
-  await ctx.env.DB.prepare("UPDATE devices SET status='revoked' WHERE id=? AND tenant_id=?").bind(d.id, d.tenant_id).run();
-  await audit(ctx, d.tenant_id, `device:${d.id}`, "device.leave", d.hostname);
+  await d.db.prepare("UPDATE devices SET status='revoked' WHERE id=? AND tenant_id=?").bind(d.id, d.tenant_id).run();
+  await audit(ctx, d.tenant_id, `device:${d.id}`, "device.leave", d.hostname, d.db);
   return json({ ok: true });
 }

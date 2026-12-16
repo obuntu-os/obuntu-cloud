@@ -20,6 +20,15 @@ database_name = "obuntu-cloud"
 database_id = "00000000-0000-0000-0000-000000000000"   # placeholder: `wrangler d1 create obuntu-cloud`
 migrations_dir = "migrations"
 
+# Optional hard per-tenant isolation + EU/US location hints (`wrangler d1 create obuntu-eu --location weur`):
+# bind additional `DB_<NAME>` databases and pass `"db_binding": "DB_TENANT_EU", "jurisdiction": "eu"`
+# when creating the tenant.
+# [[d1_databases]]
+# binding = "DB_TENANT_EU"
+# database_name = "obuntu-tenant-eu"
+# database_id = "00000000-0000-0000-0000-000000000000"
+# migrations_dir = "migrations"
+
 [vars]
 # JSON list of accepted OIDC issuers for administrators. `audience` is the client id (or the
 # Cloudflare Access application AUD tag). `jwks_uri` is optional (defaults to <issuer>/.well-known/jwks.json).
