@@ -1,7 +1,8 @@
 // Per-tenant / per-IP Durable Object guard (`TenantGuard`): absorbs high-frequency device nonces
 // and fixed-window rate limits off D1 when `env.GUARD` is bound, and transparently falls back to
 // D1 / SQLite (`nonces` and `rate_limits`) when running on Workers Free or self-hosted Node.
-import { HttpError, type Ctx, type GuardStateLike } from "./types.ts";
+import { doJurisdictionFor, locationHintFor } from "./tenancy.ts";
+import { HttpError, type Ctx, type D1Like, type GuardNamespaceLike, type GuardStateLike, type Jurisdiction } from "./types.ts";
 import { json, readJson } from "./util.ts";
 
 interface RateEntry { n: number; exp: number }
@@ -80,6 +81,12 @@ export class TenantGuard {
   }
 }
 
+function pickNamespace(ns: GuardNamespaceLike, jurisdiction?: Jurisdiction | null): { ns: GuardNamespaceLike; hint?: string } {
+  const hard = doJurisdictionFor(jurisdiction);
+  if (hard && typeof ns.jurisdiction === "function") return { ns: ns.jurisdiction(hard), hint: locationHintFor(jurisdiction) };
+  return { ns, hint: locationHintFor(jurisdiction) };
+}
+
 export async function consumeNonce(
   ctx: Ctx,
   tenantId: string,
@@ -87,11 +94,13 @@ export async function consumeNonce(
   nonce: string,
   ts: number,
   ttlMs: number,
-  locationHint?: string,
+  opts: { db?: D1Like; jurisdiction?: Jurisdiction | null; locationHint?: string } = {},
 ): Promise<void> {
   if (ctx.env.GUARD) {
-    const id = ctx.env.GUARD.idFromName(`tenant:${tenantId}`);
-    const stub = ctx.env.GUARD.get(id, locationHint ? { locationHint } : undefined);
+    const picked = pickNamespace(ctx.env.GUARD, opts.jurisdiction);
+    const hint = opts.locationHint ?? picked.hint;
+    const id = picked.ns.idFromName(`tenant:${tenantId}`);
+    const stub = picked.ns.get(id, hint ? { locationHint: hint } : undefined);
     const r = await stub.fetch("https://guard/nonce", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -101,12 +110,13 @@ export async function consumeNonce(
     if (!r.ok) throw new HttpError(502, "guard_unavailable");
     return;
   }
+  const db = opts.db ?? ctx.env.DB;
   try {
-    await ctx.env.DB.prepare("INSERT INTO nonces (device_id, nonce, ts) VALUES (?,?,?)").bind(deviceId, nonce, ts).run();
+    await db.prepare("INSERT INTO nonces (device_id, nonce, ts) VALUES (?,?,?)").bind(deviceId, nonce, ts).run();
   } catch {
     throw new HttpError(401, "replay");
   }
-  await ctx.env.DB.prepare("DELETE FROM nonces WHERE device_id=? AND ts<?").bind(deviceId, ctx.now - ttlMs).run();
+  await db.prepare("DELETE FROM nonces WHERE device_id=? AND ts<?").bind(deviceId, ctx.now - ttlMs).run();
 }
 
 export async function checkRateLimit(
@@ -116,10 +126,13 @@ export async function checkRateLimit(
   limit: number,
   seconds: number,
   locationHint?: string,
+  jurisdiction?: Jurisdiction | null,
 ): Promise<void> {
   if (ctx.env.GUARD) {
-    const id = ctx.env.GUARD.idFromName(shard);
-    const stub = ctx.env.GUARD.get(id, locationHint ? { locationHint } : undefined);
+    const picked = pickNamespace(ctx.env.GUARD, jurisdiction);
+    const hint = locationHint ?? picked.hint;
+    const id = picked.ns.idFromName(shard);
+    const stub = picked.ns.get(id, hint ? { locationHint: hint } : undefined);
     const r = await stub.fetch("https://guard/rate", {
       method: "POST",
       headers: { "content-type": "application/json" },

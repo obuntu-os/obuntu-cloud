@@ -14,6 +14,7 @@ import { issuers, verifyToken, type IssuerCfg } from "./oidc.ts";
 import { CAPS, can, require_ } from "./roles.ts";
 import { checkSection, PERM, POLICY_SCHEMA } from "./policy-schema.ts";
 import { loadTenant, SECTIONS } from "./policy.ts";
+import { tenantDb, tenantDbById } from "./tenancy.ts";
 import { HttpError, type Actor, type Ctx, type Env, type Role } from "./types.ts";
 import { audit, iso, json, parseJsonCol, readJson, targeted } from "./util.ts";
 
@@ -295,13 +296,14 @@ export async function planPolicy(ctx: WebCtx, req: Request): Promise<Response> {
   }
   // A device uses only the NEWEST bundle that targets it, so compare with the newest bundle for this same audience.
   const key = (x: string[]) => JSON.stringify([...x].sort());
-  const { results: pols } = await ctx.env.DB.prepare("SELECT serial, body, targets, expires_at FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all<{ serial: number; body: string; targets: string; expires_at: number }>();
+  const db = await tenantDb(ctx, t);
+  const { results: pols } = await db.prepare("SELECT serial, body, targets, expires_at FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all<{ serial: number; body: string; targets: string; expires_at: number }>();
   const base = pols.find((p) => key(parseJsonCol<string[]>(p.targets, [])) === key(targets as string[]));
   let before: Record<string, unknown> = {};
   if (base) { const { schema: _s, org: _o, serial: _n, issued: _i, expires: _e, targets: _t, description: _d, ...rest } = parseJsonCol<Record<string, unknown>>(base.body, {}); void [_s, _o, _n, _i, _e, _t, _d]; before = rest; }
   const diff = settings ? diffSettings(before, settings) : [];
   const rings = parseJsonCol<Record<string, number>>(t.rings, { standard: 0 });
-  const { results: devs } = await ctx.env.DB.prepare("SELECT hostname, ring, groups, last_checkin FROM devices WHERE tenant_id=? AND status='active' LIMIT 5000").bind(a.tenantId).all<{ hostname: string; ring: string; groups: string }>();
+  const { results: devs } = await db.prepare("SELECT hostname, ring, groups, last_checkin FROM devices WHERE tenant_id=? AND status='active' LIMIT 5000").bind(a.tenantId).all<{ hostname: string; ring: string; groups: string }>();
   const hit = devs.filter((d) => targeted(targets as string[], d.hostname, parseJsonCol<string[]>(d.groups, [])));
   const byRing = Object.entries(rings).map(([name, hours]) => ({ ring: name, delay_hours: hours,
     devices: hit.filter((d) => d.ring === name).length, reaches_at: iso(ctx.now + hours * 3_600_000) }));
@@ -322,7 +324,8 @@ export async function planPolicy(ctx: WebCtx, req: Request): Promise<Response> {
 async function deviceAction(ctx: WebCtx, req: Request, id: string, sess: Session): Promise<Response> {
   const b = await readJson(req, 1024);
   const a = await pickTenant(ctx, req, "device.lock");
-  const d = await ctx.env.DB.prepare("SELECT hostname FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first<{ hostname: string }>();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const d = await db.prepare("SELECT hostname FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first<{ hostname: string }>();
   if (!d) throw new HttpError(404, "no_device");
   if (typeof b.confirm !== "string" || b.confirm !== d.hostname) throw new HttpError(400, "confirmation_required", "type the computer's name to confirm");
   void sess;

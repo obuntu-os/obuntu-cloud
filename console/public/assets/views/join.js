@@ -23,9 +23,18 @@ export async function view(app) {
     out.append(h("div", { class: "card" }, h("h2", {}, "Add a computer"), h("p", { class: "muted" }, "Create a one-time code, then enter it on the computer you want to manage."),
       h("div", { class: "row" }, field("Update ring", ring), field("Groups", groups, "separate with commas"), field("Valid for (minutes)", mins)), go, result));
   }
-  out.append(h("div", { class: "card" }, h("h2", {}, "Organisation key"),
+  const JUR = [["global", "Global (nearest edge)"], ["eu", "European Union (weur)"], ["uk", "United Kingdom (weur)"], ["us", "United States (enam)"], ["fedramp", "US FedRAMP (enam)"]];
+  const jurLabel = (j) => (JUR.find((x) => x[0] === j) || [j, j || "global"])[1];
+  const jurSel = h("select", { "aria-label": "Data residency" }, JUR.map(([v, label]) => h("option", { value: v, selected: v === (t.jurisdiction || "global") }, label)));
+  out.append(h("div", { class: "card" }, h("h2", {}, "Organisation key & data residency"),
     h("p", { class: "muted" }, "Every computer pins this key when it joins. Give people the fingerprint separately so a wrong address can never make a computer trust the wrong organisation."),
-    h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, t.name), h("dt", {}, "Fingerprint"), h("dd", {}, h("code", {}, t.fingerprint)), h("dt", {}, "Signing"), h("dd", {}, t.signing_mode === "service" ? "Signed by this service" : "Signed by you (bring-your-own key)"))));
+    h("dl", { class: "kv" }, h("dt", {}, "Name"), h("dd", {}, t.name), h("dt", {}, "Fingerprint"), h("dd", {}, h("code", {}, t.fingerprint)),
+      h("dt", {}, "Signing"), h("dd", {}, t.signing_mode === "service" ? "Signed by this service" : "Signed by you (bring-your-own key)"),
+      h("dt", {}, "Database isolation"), h("dd", {}, pill(t.isolation === "dedicated" ? `Dedicated (${t.db_binding})` : "Shared (tenant-isolated)", t.isolation === "dedicated" ? "ok" : "info")),
+      h("dt", {}, "Jurisdiction"), h("dd", {}, app.can("tenant.manage") ? jurSel : pill(jurLabel(t.jurisdiction)))),
+    app.can("tenant.manage") ? h("button", { type: "button", onclick: async () => {
+      try { await api("PATCH", "/v1/tenant", { jurisdiction: jurSel.value }); app.data.invalidate(); toast("Jurisdiction saved"); app.refresh(); } catch (e) { toast(e.message, true); }
+    } }, "Save jurisdiction") : null));
   if (app.can("devices.read")) {
     const act = devs.filter((d) => d.status === "active");
     out.append(h("div", { class: "card" }, h("h2", {}, "Computers"), h("p", { class: "muted" }, "Removing a computer stops it receiving policy; its next request is refused and it shows “removed by an administrator”. Policy already applied stays until it leaves."),

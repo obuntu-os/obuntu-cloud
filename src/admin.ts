@@ -7,6 +7,7 @@ import { matrix, normaliseRole, require_, ROLES, type Cap } from "./roles.ts";
 import { audit, groupsOf, iso, json, NAME_RE, parseJsonCol, readJson, RING_RE, str } from "./util.ts";
 import { loadTenant, publishByo, publishService } from "./policy.ts";
 import { complianceReport, toCsv } from "./compliance.ts";
+import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
 
@@ -42,6 +43,8 @@ export async function createTenant(ctx: Ctx, req: Request): Promise<Response> {
   const b = await readJson(req, 8 * 1024);
   const name = str(b.name, "name", NAME_RE, 80);
   const mode = b.signing_mode === "byo" ? "byo" : "service";
+  const jurisdiction = b.jurisdiction === undefined ? "global" : parseJurisdiction(b.jurisdiction);
+  const dbBinding = validateDbBinding(ctx.env, b.db_binding);
   const id = randomId();
   let pub: string, priv: string | null = null;
   if (mode === "byo") {
@@ -52,20 +55,54 @@ export async function createTenant(ctx: Ctx, req: Request): Promise<Response> {
     pub = k.pubLine;
     priv = await wrapKey(ctx.env.MASTER_KEY, k.pkcs8, id);
   }
-  await ctx.env.DB.prepare("INSERT INTO tenants (id, name, created_at, signing_mode, signing_pub, signing_priv) VALUES (?,?,?,?,?,?)")
-    .bind(id, name, ctx.now, mode, pub, priv).run();
+  await ctx.env.DB.prepare("INSERT INTO tenants (id, name, created_at, signing_mode, signing_pub, signing_priv, jurisdiction, db_binding) VALUES (?,?,?,?,?,?,?,?)")
+    .bind(id, name, ctx.now, mode, pub, priv, jurisdiction, dbBinding).run();
   await ctx.env.DB.prepare("INSERT INTO admins (id, tenant_id, issuer, sub, email, role, created_at) VALUES (?,?,?,?,?,?,?)")
     .bind(randomId(), id, actor.issuer, actor.sub, actor.email, "owner", ctx.now).run();
-  await audit(ctx, id, actor.email || actor.sub, "tenant.create", name);
-  return json({ tenant_id: id, name, signing_mode: mode, signing_pubkey: pub, fingerprint: await minisignFingerprint(pub) }, 201);
+  const db = await tenantDb(ctx, { id, name, created_at: ctx.now, signing_mode: mode, signing_pub: pub, rings: '{"standard":0}', jurisdiction, db_binding: dbBinding });
+  await audit(ctx, id, actor.email || actor.sub, "tenant.create", `${name} (${jurisdiction}${dbBinding ? `, ${dbBinding}` : ""})`, db);
+  return json({
+    tenant_id: id, name, signing_mode: mode, signing_pubkey: pub, fingerprint: await minisignFingerprint(pub),
+    jurisdiction, isolation: dbBinding ? "dedicated" : "shared", db_binding: dbBinding,
+    location_hint: locationHintFor(jurisdiction) ?? null,
+  }, 201);
 }
 
 export async function tenantInfo(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "tenant.read");
   const t = await loadTenant(ctx, a.tenantId);
   const { results: admins } = await ctx.env.DB.prepare("SELECT email, role FROM admins WHERE tenant_id=?").bind(a.tenantId).all();
-  return json({ tenant_id: t.id, name: t.name, signing_mode: t.signing_mode, signing_pubkey: t.signing_pub,
-    fingerprint: await minisignFingerprint(t.signing_pub), rings: parseJsonCol(t.rings, {}), admins, role: a.role });
+  const jurisdiction = t.jurisdiction ?? "global";
+  return json({
+    tenant_id: t.id, name: t.name, signing_mode: t.signing_mode, signing_pubkey: t.signing_pub,
+    fingerprint: await minisignFingerprint(t.signing_pub), rings: parseJsonCol(t.rings, {}), admins, role: a.role,
+    jurisdiction, isolation: t.db_binding ? "dedicated" : "shared", db_binding: t.db_binding ?? null,
+    location_hint: locationHintFor(jurisdiction) ?? null,
+  });
+}
+
+export async function patchTenant(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b = await readJson(req, 4 * 1024);
+  const t = await loadTenant(ctx, a.tenantId);
+  let jurisdiction = t.jurisdiction ?? "global";
+  let dbBinding = t.db_binding ?? null;
+  if (b.jurisdiction !== undefined) jurisdiction = parseJurisdiction(b.jurisdiction);
+  if (b.db_binding !== undefined) {
+    const nextBinding = validateDbBinding(ctx.env, b.db_binding);
+    if (nextBinding !== dbBinding) {
+      const curDb = await tenantDb(ctx, t);
+      const devs = await curDb.prepare("SELECT COUNT(*) AS n FROM devices WHERE tenant_id=?").bind(t.id).first<{ n: number }>();
+      const pols = await curDb.prepare("SELECT COUNT(*) AS n FROM policies WHERE tenant_id=?").bind(t.id).first<{ n: number }>();
+      if ((devs?.n ?? 0) > 0 || (pols?.n ?? 0) > 0)
+        throw new HttpError(409, "tenant_not_empty", "database binding can only be changed before devices or policies exist");
+      dbBinding = nextBinding;
+    }
+  }
+  await ctx.env.DB.prepare("UPDATE tenants SET jurisdiction=?, db_binding=? WHERE id=?").bind(jurisdiction, dbBinding, t.id).run();
+  const db = await tenantDb(ctx, { ...t, jurisdiction, db_binding: dbBinding });
+  await audit(ctx, t.id, a.label, "tenant.update", `jurisdiction=${jurisdiction} isolation=${dbBinding ? "dedicated" : "shared"}`, db);
+  return json({ jurisdiction, isolation: dbBinding ? "dedicated" : "shared", db_binding: dbBinding, location_hint: locationHintFor(jurisdiction) ?? null });
 }
 
 export async function setRings(ctx: Ctx, req: Request): Promise<Response> {
@@ -125,13 +162,15 @@ function deviceView(r: Record<string, unknown>) {
 
 export async function listDevices(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "devices.read");
-  const { results } = await ctx.env.DB.prepare("SELECT * FROM devices WHERE tenant_id=? ORDER BY hostname LIMIT 1000").bind(a.tenantId).all();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const { results } = await db.prepare("SELECT * FROM devices WHERE tenant_id=? ORDER BY hostname LIMIT 1000").bind(a.tenantId).all();
   return json({ devices: results.map(deviceView) });
 }
 
 export async function getDevice(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await member(ctx, req, "devices.read");
-  const r = await ctx.env.DB.prepare("SELECT * FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const r = await db.prepare("SELECT * FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first();
   if (!r) throw new HttpError(404, "no_device");
   return json({ ...deviceView(r), checkin: parseJsonCol(r.last_checkin, null) });
 }
@@ -139,25 +178,27 @@ export async function getDevice(ctx: Ctx, req: Request, id: string): Promise<Res
 export async function patchDevice(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await member(ctx, req, "device.update");
   const b = await readJson(req, 4 * 1024);
-  const d = await ctx.env.DB.prepare("SELECT id FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const d = await db.prepare("SELECT id FROM devices WHERE id=? AND tenant_id=?").bind(id, a.tenantId).first();
   if (!d) throw new HttpError(404, "no_device");
   if (b.ring !== undefined) {
     const ring = str(b.ring, "ring", RING_RE, 32);
     const t = await loadTenant(ctx, a.tenantId);
     if (!(ring in parseJsonCol<Record<string, number>>(t.rings, {}))) throw new HttpError(400, "bad_field", "unknown ring");
-    await ctx.env.DB.prepare("UPDATE devices SET ring=? WHERE id=? AND tenant_id=?").bind(ring, id, a.tenantId).run();
+    await db.prepare("UPDATE devices SET ring=? WHERE id=? AND tenant_id=?").bind(ring, id, a.tenantId).run();
   }
   if (b.groups !== undefined)
-    await ctx.env.DB.prepare("UPDATE devices SET groups=? WHERE id=? AND tenant_id=?").bind(JSON.stringify(groupsOf(b.groups)), id, a.tenantId).run();
-  await audit(ctx, a.tenantId, a.label, "device.update", id);
+    await db.prepare("UPDATE devices SET groups=? WHERE id=? AND tenant_id=?").bind(JSON.stringify(groupsOf(b.groups)), id, a.tenantId).run();
+  await audit(ctx, a.tenantId, a.label, "device.update", id, db);
   return json({ ok: true });
 }
 
 export async function revokeDevice(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await member(ctx, req, "device.revoke");
-  const r = await ctx.env.DB.prepare("UPDATE devices SET status='revoked' WHERE id=? AND tenant_id=?").bind(id, a.tenantId).run();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const r = await db.prepare("UPDATE devices SET status='revoked' WHERE id=? AND tenant_id=?").bind(id, a.tenantId).run();
   if (!r.meta.changes) throw new HttpError(404, "no_device");
-  await audit(ctx, a.tenantId, a.label, "device.revoke", id);
+  await audit(ctx, a.tenantId, a.label, "device.revoke", id, db);
   return json({ ok: true });
 }
 
@@ -166,12 +207,13 @@ export async function requestAction(ctx: Ctx, req: Request, id: string): Promise
   const b = await readJson(req, 1024);
   if (b.kind !== "lock" && b.kind !== "wipe_request") throw new HttpError(400, "bad_field", "kind is lock or wipe_request");
   if (b.kind === "wipe_request") require_(a.role, "device.wipe_request");
-  const d = await ctx.env.DB.prepare("SELECT id FROM devices WHERE id=? AND tenant_id=? AND status='active'").bind(id, a.tenantId).first();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const d = await db.prepare("SELECT id FROM devices WHERE id=? AND tenant_id=? AND status='active'").bind(id, a.tenantId).first();
   if (!d) throw new HttpError(404, "no_device");
   const aid = randomId();
-  await ctx.env.DB.prepare("INSERT INTO device_actions (id, tenant_id, device_id, kind, requested_by, requested_at) VALUES (?,?,?,?,?,?)")
+  await db.prepare("INSERT INTO device_actions (id, tenant_id, device_id, kind, requested_by, requested_at) VALUES (?,?,?,?,?,?)")
     .bind(aid, a.tenantId, id, b.kind, a.label.slice(0, 120), ctx.now).run();
-  await audit(ctx, a.tenantId, a.label, `device.${b.kind}`, id);
+  await audit(ctx, a.tenantId, a.label, `device.${b.kind}`, id, db);
   return json({ action_id: aid, note: "delivered at the device's next check-in" }, 201);
 }
 
@@ -185,13 +227,15 @@ export async function publishPolicy(ctx: Ctx, req: Request): Promise<Response> {
 
 export async function listPolicies(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "policy.read");
-  const { results } = await ctx.env.DB.prepare("SELECT serial, targets, created_at, expires_at, created_by FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const { results } = await db.prepare("SELECT serial, targets, created_at, expires_at, created_by FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all();
   return json({ policies: results.map((p) => ({ serial: p.serial, targets: parseJsonCol(p.targets, []), created_at: iso(Number(p.created_at)), expires: iso(Number(p.expires_at)), created_by: p.created_by })) });
 }
 
 export async function getPolicy(ctx: Ctx, req: Request, serial: number): Promise<Response> {
   const a = await member(ctx, req, "policy.read");
-  const p = await ctx.env.DB.prepare("SELECT serial, body, signature FROM policies WHERE tenant_id=? AND serial=?").bind(a.tenantId, serial).first();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const p = await db.prepare("SELECT serial, body, signature FROM policies WHERE tenant_id=? AND serial=?").bind(a.tenantId, serial).first();
   if (!p) throw new HttpError(404, "no_policy");
   return json({ serial: p.serial, bundle: p.body, signature: p.signature });
 }
@@ -208,7 +252,8 @@ export async function compliance(ctx: Ctx, req: Request): Promise<Response> {
 
 export async function auditLog(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "audit.read");
-  const { results } = await ctx.env.DB.prepare("SELECT id, at, actor, action, detail FROM audit WHERE tenant_id=? ORDER BY id DESC LIMIT 200").bind(a.tenantId).all();
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const { results } = await db.prepare("SELECT id, at, actor, action, detail FROM audit WHERE tenant_id=? ORDER BY id DESC LIMIT 200").bind(a.tenantId).all();
   return json({ events: results.map((e) => ({ ...e, at: iso(Number(e.at)) })) });
 }
 
