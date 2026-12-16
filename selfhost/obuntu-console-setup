@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Set up the self-hosted Obuntu Enterprise Center on this computer.
-#   sudo obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
+#   sudo ./selfhost/obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
 #        (--directory-realm CORP.EXAMPLE | --oidc-issuer URL --oidc-client-id ID --owner-email you@example.com)
 # Needs Node.js 22.18 or newer (it runs the TypeScript directly). Idempotent: safe to run again.
 # --prefix DIR installs under DIR without creating users or touching systemd (used by the tests).
