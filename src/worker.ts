@@ -2,6 +2,7 @@
 // Static files (console/public) are served by Workers Static Assets (wrangler.toml [assets]).
 import { handleWeb, fetchJsonCached, type WebEnv } from "./web.ts";
 import { renewExpiring } from "./policy.ts";
+import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 import type { MessageBatchLike } from "./types.ts";
@@ -13,6 +14,7 @@ export default {
     const ctx = { env, now: Date.now(), fetchJwks: (u: string) => fetchJsonCached(u, (a, i) => fetch(a, i)) };
     await renewExpiring(ctx);
     await pruneExpiredArchives(ctx);
+    await checkHeldRollouts(ctx);
   },
   queue: async (batch: MessageBatchLike<QueueJob>, env: WebEnv) => {
     const fetchJwks = (u: string) => fetchJsonCached(u, (a, i) => fetch(a, i));

@@ -5,6 +5,7 @@ import { json } from "./util.ts";
 import * as admin from "./admin.ts";
 import * as device from "./device.ts";
 import { renewExpiring } from "./policy.ts";
+import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
@@ -35,6 +36,8 @@ add("POST", "/v1/devices/:id/actions", admin.requestAction);
 add("POST", "/v1/policy", admin.publishPolicy);
 add("GET", "/v1/policy", admin.listPolicies);
 add("GET", "/v1/policy/:serial", (c, r, s) => admin.getPolicy(c, r, Number(s)));
+add("GET", "/v1/policy/:serial/rollout", (c, r, s) => admin.getPolicyRollout(c, r, Number(s)));
+add("POST", "/v1/policy/:serial/rollout", (c, r, s) => admin.postPolicyRollout(c, r, Number(s)));
 add("GET", "/v1/compliance", admin.compliance);
 add("POST", "/v1/compliance/archives", admin.archiveCompliance);
 add("GET", "/v1/compliance/archives", admin.listComplianceArchives);
@@ -86,6 +89,7 @@ export default {
     const ctx = { env, now: Date.now(), fetchJwks };
     await renewExpiring(ctx);
     await pruneExpiredArchives(ctx);
+    await checkHeldRollouts(ctx);
   },
   queue: async (batch: MessageBatchLike<QueueJob>, env: Env) => {
     await processQueueBatch(batch, env, { fetchJwks }, (c, tid, actor, params) => createArchive(c, tid, actor, params));

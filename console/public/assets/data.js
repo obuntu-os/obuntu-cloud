@@ -11,6 +11,7 @@ export function makeData() {
     compliance: () => memo("compliance", () => api("GET", "/v1/compliance")),
     archives: () => memo("archives", () => api("GET", "/v1/compliance/archives").then((r) => r.archives)),
     policies: () => memo("policies", () => api("GET", "/v1/policy").then((r) => r.policies)),
+    rollout: (serial) => memo("rollout:" + serial, () => api("GET", "/v1/policy/" + serial + "/rollout")),
     bundle: (serial) => memo("bundle:" + serial, () => api("GET", "/v1/policy/" + serial).then((r) => ({ ...r, doc: JSON.parse(r.bundle) }))),
     audit: () => memo("audit", () => api("GET", "/v1/audit").then((r) => r.events)),
     webhooks: () => memo("webhooks", () => api("GET", "/v1/webhooks").then((r) => r.webhooks)),
