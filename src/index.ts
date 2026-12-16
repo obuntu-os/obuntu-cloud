@@ -1,11 +1,12 @@
 // Obuntu Cloud: Cloudflare Worker entry. Experimental prototype.
-import { HttpError, type Ctx, type Env } from "./types.ts";
+import { HttpError, type Ctx, type Env, type MessageBatchLike } from "./types.ts";
 export { TenantGuard } from "./guard.ts";
 import { json } from "./util.ts";
 import * as admin from "./admin.ts";
 import * as device from "./device.ts";
 import { renewExpiring } from "./policy.ts";
-import { pruneExpiredArchives } from "./archive.ts";
+import { createArchive, pruneExpiredArchives } from "./archive.ts";
+import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
 type Handler = (ctx: Ctx, req: Request, ...p: string[]) => Promise<Response>;
 const routes: [string, RegExp, Handler][] = [];
@@ -40,6 +41,11 @@ add("GET", "/v1/compliance/archives", admin.listComplianceArchives);
 add("GET", "/v1/compliance/archives/:id", admin.getComplianceArchive);
 add("PUT", "/v1/compliance/archives/:id/signature", admin.signComplianceArchive);
 add("DELETE", "/v1/compliance/archives/:id", admin.deleteComplianceArchive);
+add("POST", "/v1/webhooks", admin.createSiemWebhook);
+add("GET", "/v1/webhooks", admin.listSiemWebhooks);
+add("PATCH", "/v1/webhooks/:id", admin.patchSiemWebhook);
+add("DELETE", "/v1/webhooks/:id", admin.deleteSiemWebhook);
+add("POST", "/v1/webhooks/:id/test", admin.testSiemWebhook);
 add("GET", "/v1/audit", admin.auditLog);
 
 const jwksCache = new Map<string, { at: number; v: unknown }>();
@@ -80,5 +86,8 @@ export default {
     const ctx = { env, now: Date.now(), fetchJwks };
     await renewExpiring(ctx);
     await pruneExpiredArchives(ctx);
+  },
+  queue: async (batch: MessageBatchLike<QueueJob>, env: Env) => {
+    await processQueueBatch(batch, env, { fetchJwks }, (c, tid, actor, params) => createArchive(c, tid, actor, params));
   },
 };
