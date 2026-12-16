@@ -5,6 +5,7 @@ import { json } from "./util.ts";
 import * as admin from "./admin.ts";
 import * as device from "./device.ts";
 import { renewExpiring } from "./policy.ts";
+import { pruneExpiredArchives } from "./archive.ts";
 
 type Handler = (ctx: Ctx, req: Request, ...p: string[]) => Promise<Response>;
 const routes: [string, RegExp, Handler][] = [];
@@ -34,6 +35,11 @@ add("POST", "/v1/policy", admin.publishPolicy);
 add("GET", "/v1/policy", admin.listPolicies);
 add("GET", "/v1/policy/:serial", (c, r, s) => admin.getPolicy(c, r, Number(s)));
 add("GET", "/v1/compliance", admin.compliance);
+add("POST", "/v1/compliance/archives", admin.archiveCompliance);
+add("GET", "/v1/compliance/archives", admin.listComplianceArchives);
+add("GET", "/v1/compliance/archives/:id", admin.getComplianceArchive);
+add("PUT", "/v1/compliance/archives/:id/signature", admin.signComplianceArchive);
+add("DELETE", "/v1/compliance/archives/:id", admin.deleteComplianceArchive);
 add("GET", "/v1/audit", admin.auditLog);
 
 const jwksCache = new Map<string, { at: number; v: unknown }>();
@@ -70,5 +76,9 @@ export async function handle(req: Request, env: Env, over: Partial<Ctx> = {}): P
 
 export default {
   fetch: (req: Request, env: Env) => handle(req, env),
-  scheduled: async (_e: unknown, env: Env) => { await renewExpiring({ env, now: Date.now(), fetchJwks }); },
+  scheduled: async (_e: unknown, env: Env) => {
+    const ctx = { env, now: Date.now(), fetchJwks };
+    await renewExpiring(ctx);
+    await pruneExpiredArchives(ctx);
+  },
 };

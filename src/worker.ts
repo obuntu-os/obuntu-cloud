@@ -2,11 +2,14 @@
 // Static files (console/public) are served by Workers Static Assets (wrangler.toml [assets]).
 import { handleWeb, fetchJsonCached, type WebEnv } from "./web.ts";
 import { renewExpiring } from "./policy.ts";
+import { pruneExpiredArchives } from "./archive.ts";
 export { TenantGuard } from "./guard.ts";
 
 export default {
   fetch: (req: Request, env: WebEnv) => handleWeb(req, env),
   scheduled: async (_e: unknown, env: WebEnv) => {
-    await renewExpiring({ env, now: Date.now(), fetchJwks: (u) => fetchJsonCached(u, (a, i) => fetch(a, i)) });
+    const ctx = { env, now: Date.now(), fetchJwks: (u: string) => fetchJsonCached(u, (a, i) => fetch(a, i)) };
+    await renewExpiring(ctx);
+    await pruneExpiredArchives(ctx);
   },
 };

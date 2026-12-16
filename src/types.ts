@@ -33,12 +33,24 @@ export interface GuardNamespaceLike {
 
 export type Jurisdiction = "global" | "eu" | "uk" | "us" | "fedramp";
 
+// Structural Cloudflare R2 types so Workers R2 and self-hosted / mock buckets share one interface.
+export interface R2ObjectBodyLike {
+  text(): Promise<string>;
+}
+export interface R2BucketLike {
+  put(key: string, value: string | Uint8Array, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
+  get(key: string): Promise<R2ObjectBodyLike | null>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
 export interface Env {
   DB: D1Like;
   /** Optional map of dedicated per-tenant D1 databases (or `DB_<NAME>` bindings on `Env`). */
   TENANT_DBS?: Record<string, D1Like>;
   /** Optional Durable Object namespace (`TenantGuard`) for per-tenant nonces and rate limits. */
   GUARD?: GuardNamespaceLike;
+  /** Optional Cloudflare R2 bucket for immutable signed compliance evidence archives. */
+  EVIDENCE_BUCKET?: R2BucketLike;
   /** base64 of 32 random bytes; wraps tenant signing keys at rest (wrangler secret). */
   MASTER_KEY: string;
   /** JSON: [{issuer, audience, jwks_uri?, name?}] */

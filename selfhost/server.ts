@@ -3,21 +3,48 @@
 // Binds to loopback by default; put HTTPS in front (TLS_CERT/TLS_KEY here, a reverse proxy, or obuntu-tunnel).
 import { createServer as createHttp, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttps } from "node:https";
-import { readFileSync, statSync, existsSync } from "node:fs";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { readFileSync, statSync, existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { openDb } from "./d1.ts";
 import { makeDirAuth } from "./dirauth.ts";
 import { handleWeb, type WebCtx, type WebEnv } from "../src/web.ts";
 import { renewExpiring } from "../src/policy.ts";
+import { pruneExpiredArchives } from "../src/archive.ts";
+import type { R2BucketLike } from "../src/types.ts";
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".webmanifest": "application/manifest+json", ".txt": "text/plain; charset=utf-8" };
 
 export interface ServerCfg {
   db: string; publicDir: string; migrations: string; masterKeyFile: string; publicUrl: string;
-  tenantDbs?: Record<string, string>;
+  tenantDbs?: Record<string, string>; evidenceDir?: string;
   listen?: string; port?: number; tlsCert?: string; tlsKey?: string; trustProxy?: "none" | "cloudflare" | "xff";
   env?: Partial<WebEnv>; dirAuth?: WebCtx["dirAuth"]; http?: WebCtx["http"];
+}
+
+function fsBucket(rootDir: string): R2BucketLike {
+  const baseDir = resolve(rootDir);
+  const safePath = (key: string) => {
+    const full = normalize(join(baseDir, key));
+    if (full !== baseDir && !full.startsWith(baseDir + sep)) throw new Error("invalid bucket key");
+    return full;
+  };
+  return {
+    async put(key, value) {
+      const p = safePath(key);
+      mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+      writeFileSync(p, typeof value === "string" ? value : Buffer.from(value), { mode: 0o600 });
+    },
+    async get(key) {
+      const p = safePath(key);
+      if (!existsSync(p)) return null;
+      const buf = readFileSync(p, "utf8");
+      return { async text() { return buf; } };
+    },
+    async delete(keys) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) rmSync(safePath(k), { force: true });
+    },
+  };
 }
 
 export function cfgFromEnv(e: NodeJS.ProcessEnv): ServerCfg {
@@ -28,7 +55,7 @@ export function cfgFromEnv(e: NodeJS.ProcessEnv): ServerCfg {
   return {
     db: need("OBUNTU_CONSOLE_DB"), masterKeyFile: need("OBUNTU_CONSOLE_MASTER_KEY_FILE"), publicUrl: need("PUBLIC_URL"),
     publicDir: e.OBUNTU_CONSOLE_PUBLIC ?? join(here, "console/public"), migrations: e.OBUNTU_CONSOLE_MIGRATIONS ?? join(here, "migrations"),
-    tenantDbs, listen: e.LISTEN ?? "127.0.0.1", port: Number(e.PORT ?? 8787), tlsCert: e.TLS_CERT, tlsKey: e.TLS_KEY,
+    tenantDbs, evidenceDir: e.OBUNTU_CONSOLE_EVIDENCE_DIR, listen: e.LISTEN ?? "127.0.0.1", port: Number(e.PORT ?? 8787), tlsCert: e.TLS_CERT, tlsKey: e.TLS_KEY,
     trustProxy: (e.TRUST_PROXY as ServerCfg["trustProxy"]) ?? "none",
     env: { OIDC_ISSUERS: e.OIDC_ISSUERS ?? "[]", OIDC_CLIENT_SECRET: e.OIDC_CLIENT_SECRET, CONSOLE_ISSUER: e.CONSOLE_ISSUER,
       DIRECTORY_REALM: realm, DIRECTORY_ROLES: e.DIRECTORY_ROLES, DIRECTORY_TENANT: e.DIRECTORY_TENANT, ALLOW_SIGNUP: "0" },
@@ -53,7 +80,15 @@ export function makeServer(cfg: ServerCfg) {
     ? Object.fromEntries(Object.entries(cfg.tenantDbs).map(([k, p]) => [k, openDb(p, cfg.migrations)]))
     : undefined;
   const master = readFileSync(cfg.masterKeyFile, "utf8").trim();
-  const env: WebEnv = { DB: db, ...(tenantDbs ? { TENANT_DBS: tenantDbs } : {}), MASTER_KEY: master, OIDC_ISSUERS: "[]", PUBLIC_URL: cfg.publicUrl, ...cfg.env };
+  const env: WebEnv = {
+    DB: db,
+    ...(tenantDbs ? { TENANT_DBS: tenantDbs } : {}),
+    ...(cfg.evidenceDir ? { EVIDENCE_BUCKET: fsBucket(cfg.evidenceDir) } : {}),
+    MASTER_KEY: master,
+    OIDC_ISSUERS: "[]",
+    PUBLIC_URL: cfg.publicUrl,
+    ...cfg.env,
+  };
   const root = resolve(cfg.publicDir);
   const base = new URL(cfg.publicUrl);
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -83,8 +118,12 @@ export function makeServer(cfg: ServerCfg) {
     }
   };
   const server = cfg.tlsCert && cfg.tlsKey ? createHttps({ cert: readFileSync(cfg.tlsCert), key: readFileSync(cfg.tlsKey) }, handler) : createHttp(handler);
-  // the Cloudflare cron's job: re-sign policies that are about to expire
-  const timer = setInterval(() => { renewExpiring({ env, now: Date.now(), fetchJwks: async () => ({}) }).catch(() => {}); }, 6 * 3_600_000);
+  // the Cloudflare cron's job: re-sign policies that are about to expire and prune expired evidence archives
+  const timer = setInterval(() => {
+    const ctx = { env, now: Date.now(), fetchJwks: async () => ({}) };
+    renewExpiring(ctx).catch(() => {});
+    pruneExpiredArchives(ctx).catch(() => {});
+  }, 6 * 3_600_000);
   timer.unref();
   return { server, env, db, close: () => { clearInterval(timer); server.close(); db.raw.close(); } };
 }
