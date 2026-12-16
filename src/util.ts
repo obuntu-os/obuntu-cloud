@@ -1,6 +1,8 @@
 import { HttpError } from "./types.ts";
 import type { Ctx, D1Like } from "./types.ts";
+import { randomId } from "./crypto.ts";
 import { tenantDbById } from "./tenancy.ts";
+import { emitSiemEvent } from "./webhooks.ts";
 
 export function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -45,8 +47,10 @@ export async function audit(ctx: Ctx, tenantId: string, actor: string, action: s
   if (!db) {
     try { db = (await tenantDbById(ctx, tenantId)).db; } catch { db = ctx.env.DB; }
   }
+  const actorClean = actor.slice(0, 120), detailClean = detail.slice(0, 300);
   await db.prepare("INSERT INTO audit (tenant_id, at, actor, action, detail) VALUES (?,?,?,?,?)")
-    .bind(tenantId, ctx.now, actor.slice(0, 120), action, detail.slice(0, 300)).run();
+    .bind(tenantId, ctx.now, actorClean, action, detailClean).run();
+  await emitSiemEvent(ctx, { tenant_id: tenantId, event_id: randomId(), at: ctx.now, actor: actorClean, action, detail: detailClean }, db);
 }
 
 export function parseJsonCol<T>(s: unknown, dflt: T): T {

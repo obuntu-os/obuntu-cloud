@@ -12,6 +12,7 @@ export const ROLES: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 
 export type Cap =
   | "tenant.read" | "devices.read" | "compliance.read" | "compliance.archive" | "audit.read" | "policy.read" | "admins.read"
+  | "webhooks.read" | "webhooks.manage"
   | "joincode.create" | "device.lock" | "device.wipe_request" | "device.update" | "device.revoke"
   | "policy.publish" | "rings.set" | "admins.manage" | "tenant.manage";
 
@@ -20,7 +21,8 @@ const OA: Role[] = ["owner", "admin"];
 export const CAPS: Record<Cap, Role[]> = {
   "tenant.read": ALL, "devices.read": ALL, "compliance.read": ALL, "compliance.archive": OA,
   "audit.read": ["owner", "admin", "auditor"], "policy.read": ["owner", "admin", "auditor"],
-  "admins.read": ["owner", "admin", "auditor"],
+  "admins.read": ["owner", "admin", "auditor"], "webhooks.read": ["owner", "admin", "auditor"],
+  "webhooks.manage": OA,
   "joincode.create": ["owner", "admin", "helpdesk"], "device.lock": ["owner", "admin", "helpdesk"],
   "device.wipe_request": OA, "device.update": OA, "device.revoke": OA,
   "policy.publish": OA, "rings.set": OA, "admins.manage": ["owner"], "tenant.manage": ["owner"],
