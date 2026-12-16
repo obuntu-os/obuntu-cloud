@@ -2,6 +2,7 @@
 // (enterprise/policy.py): a JSON bundle + a minisign signature, verified on the device against
 // the tenant key it pinned at enrolment. The service never re-serialises a stored bundle.
 import { minisignSign, minisignVerify, unwrapKey, utf8 } from "./crypto.ts";
+import { evaluateRings, loadActiveFleet, parseRingGate, type RolloutState } from "./rollout.ts";
 import { tenantDb } from "./tenancy.ts";
 import { HttpError, type Ctx, type D1Like, type Jurisdiction } from "./types.ts";
 import { audit, iso, parseJsonCol, str, targeted } from "./util.ts";
@@ -13,7 +14,7 @@ const DAY = 86_400_000;
 
 export interface Tenant {
   id: string; name: string; created_at?: number; signing_mode: "service" | "byo"; signing_pub: string;
-  signing_priv: string | null; rings: string; next_serial: number;
+  signing_priv: string | null; rings: string; ring_gate?: string; next_serial: number;
   jurisdiction?: Jurisdiction; db_binding?: string | null;
 }
 
@@ -102,15 +103,30 @@ export interface DeviceRow { id: string; tenant_id: string; hostname: string; ri
 /** Newest non-expired bundle newer than `have` that targets this device and has reached its ring. */
 export async function selectPolicy(ctx: Ctx, t: Tenant, d: DeviceRow, have: number) {
   const rings = parseJsonCol<Record<string, number>>(t.rings, { standard: 0 });
-  const delayMs = (rings[d.ring] ?? 0) * 3_600_000;
+  const ringHours = rings[d.ring] ?? 0;
+  const delayMs = ringHours * 3_600_000;
+  const minDelay = Object.values(rings).length ? Math.min(...Object.values(rings)) : 0;
+  const gate = parseRingGate(t.ring_gate);
   const groups = parseJsonCol<string[]>(d.groups, []);
   const db = await tenantDb(ctx, t);
   const { results } = await db.prepare(
-    "SELECT serial, body, signature, targets, created_at FROM policies WHERE tenant_id=? AND serial>? AND expires_at>? ORDER BY serial DESC LIMIT 50")
-    .bind(d.tenant_id, have, ctx.now).all<{ serial: number; body: string; signature: string; targets: string; created_at: number }>();
+    "SELECT serial, body, signature, targets, created_at, rollout_state FROM policies WHERE tenant_id=? AND serial>? AND expires_at>? ORDER BY serial DESC LIMIT 50")
+    .bind(d.tenant_id, have, ctx.now).all<{ serial: number; body: string; signature: string; targets: string; created_at: number; rollout_state?: RolloutState }>();
+  let fleet: Awaited<ReturnType<typeof loadActiveFleet>> | null = null;
   for (const p of results) {
-    if (p.created_at + delayMs > ctx.now) continue;                       // this ring is not due yet
-    if (!targeted(parseJsonCol<string[]>(p.targets, []), d.hostname, groups)) continue;
+    const state: RolloutState = (p.rollout_state ?? "auto") as RolloutState;
+    if (state === "paused") continue;
+    const targets = parseJsonCol<string[]>(p.targets, []);
+    if (!targeted(targets, d.hostname, groups)) continue;
+    if (state !== "promoted") {
+      if (p.created_at + delayMs > ctx.now) continue;                       // this ring is not due yet
+      if (gate.enabled && ringHours > minDelay) {
+        fleet ??= await loadActiveFleet(db, d.tenant_id);
+        const entries = evaluateRings(ctx.now, rings, gate, { serial: p.serial, targets, created_at: Number(p.created_at), rollout_state: state }, fleet);
+        const myRing = entries.find((e) => e.ring === d.ring);
+        if (myRing && !myRing.unlocked) continue;
+      }
+    }
     return { serial: p.serial, name: "policy.json", bundle: p.body, signature: p.signature };
   }
   return null;
