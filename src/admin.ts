@@ -6,6 +6,7 @@ import { HttpError, type Actor, type Ctx, type Role } from "./types.ts";
 import { matrix, normaliseRole, require_, ROLES, type Cap } from "./roles.ts";
 import { audit, groupsOf, iso, json, NAME_RE, parseJsonCol, readJson, RING_RE, str } from "./util.ts";
 import { loadTenant, publishByo, publishService } from "./policy.ts";
+import { parseRingGate, policyRolloutReport, setPolicyRolloutState, validateRingGate } from "./rollout.ts";
 import { complianceReport, toCsv } from "./compliance.ts";
 import { createArchive, deleteArchive, getArchive, listArchives, signByoArchive } from "./archive.ts";
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, type SnapshotJob } from "./webhooks.ts";
@@ -77,7 +78,8 @@ export async function tenantInfo(ctx: Ctx, req: Request): Promise<Response> {
   const jurisdiction = t.jurisdiction ?? "global";
   return json({
     tenant_id: t.id, name: t.name, signing_mode: t.signing_mode, signing_pubkey: t.signing_pub,
-    fingerprint: await minisignFingerprint(t.signing_pub), rings: parseJsonCol(t.rings, {}), admins, role: a.role,
+    fingerprint: await minisignFingerprint(t.signing_pub), rings: parseJsonCol(t.rings, {}),
+    ring_gate: parseRingGate(t.ring_gate), admins, role: a.role,
     jurisdiction, isolation: t.db_binding ? "dedicated" : "shared", db_binding: t.db_binding ?? null,
     location_hint: locationHintFor(jurisdiction) ?? null,
   });
@@ -110,18 +112,27 @@ export async function patchTenant(ctx: Ctx, req: Request): Promise<Response> {
 export async function setRings(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "rings.set");
   const b = await readJson(req, 4 * 1024);
-  const rings = b.rings as Record<string, unknown>;
-  if (!rings || typeof rings !== "object" || Array.isArray(rings) || Object.keys(rings).length > 10 || !("standard" in rings))
-    throw new HttpError(400, "bad_field", "rings: up to 10 named rings, and 'standard' is required");
-  const clean: Record<string, number> = {};
-  for (const [k, v] of Object.entries(rings)) {
-    str(k, "ring name", RING_RE, 32);
-    if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 720) throw new HttpError(400, "bad_field", "ring delay is 0-720 hours");
-    clean[k] = v as number;
+  const t = await loadTenant(ctx, a.tenantId);
+  if (b.rings === undefined && b.gate === undefined)
+    throw new HttpError(400, "bad_field", "provide rings and/or gate");
+  let clean: Record<string, number> = parseJsonCol(t.rings, { standard: 0 });
+  if (b.rings !== undefined) {
+    const rings = b.rings as Record<string, unknown>;
+    if (!rings || typeof rings !== "object" || Array.isArray(rings) || Object.keys(rings).length > 10 || !("standard" in rings))
+      throw new HttpError(400, "bad_field", "rings: up to 10 named rings, and 'standard' is required");
+    clean = {};
+    for (const [k, v] of Object.entries(rings)) {
+      str(k, "ring name", RING_RE, 32);
+      if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 720) throw new HttpError(400, "bad_field", "ring delay is 0-720 hours");
+      clean[k] = v as number;
+    }
   }
-  await ctx.env.DB.prepare("UPDATE tenants SET rings=? WHERE id=?").bind(JSON.stringify(clean), a.tenantId).run();
-  await audit(ctx, a.tenantId, a.label, "rings.set", JSON.stringify(clean));
-  return json({ rings: clean });
+  const curGate = parseRingGate(t.ring_gate);
+  const gate = b.gate !== undefined ? validateRingGate(b.gate, curGate) : curGate;
+  await ctx.env.DB.prepare("UPDATE tenants SET rings=?, ring_gate=? WHERE id=?")
+    .bind(JSON.stringify(clean), JSON.stringify(gate), a.tenantId).run();
+  await audit(ctx, a.tenantId, a.label, "rings.set", JSON.stringify({ rings: clean, gate }));
+  return json({ rings: clean, ring_gate: gate });
 }
 
 export async function addAdmin(ctx: Ctx, req: Request): Promise<Response> {
@@ -230,16 +241,31 @@ export async function publishPolicy(ctx: Ctx, req: Request): Promise<Response> {
 export async function listPolicies(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "policy.read");
   const { db } = await tenantDbById(ctx, a.tenantId);
-  const { results } = await db.prepare("SELECT serial, targets, created_at, expires_at, created_by FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all();
-  return json({ policies: results.map((p) => ({ serial: p.serial, targets: parseJsonCol(p.targets, []), created_at: iso(Number(p.created_at)), expires: iso(Number(p.expires_at)), created_by: p.created_by })) });
+  const { results } = await db.prepare("SELECT serial, targets, created_at, expires_at, created_by, rollout_state FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 100").bind(a.tenantId).all();
+  return json({ policies: results.map((p) => ({ serial: p.serial, targets: parseJsonCol(p.targets, []), created_at: iso(Number(p.created_at)), expires: iso(Number(p.expires_at)), created_by: p.created_by, rollout_state: p.rollout_state ?? "auto" })) });
 }
 
 export async function getPolicy(ctx: Ctx, req: Request, serial: number): Promise<Response> {
   const a = await member(ctx, req, "policy.read");
   const { db } = await tenantDbById(ctx, a.tenantId);
-  const p = await db.prepare("SELECT serial, body, signature FROM policies WHERE tenant_id=? AND serial=?").bind(a.tenantId, serial).first();
+  const p = await db.prepare("SELECT serial, body, signature, rollout_state FROM policies WHERE tenant_id=? AND serial=?").bind(a.tenantId, serial).first();
   if (!p) throw new HttpError(404, "no_policy");
-  return json({ serial: p.serial, bundle: p.body, signature: p.signature });
+  return json({ serial: p.serial, bundle: p.body, signature: p.signature, rollout_state: p.rollout_state ?? "auto" });
+}
+
+export async function getPolicyRollout(ctx: Ctx, req: Request, serial: number): Promise<Response> {
+  const a = await member(ctx, req, "policy.read");
+  if (!Number.isInteger(serial) || serial < 1) throw new HttpError(400, "bad_field", "serial");
+  const t = await loadTenant(ctx, a.tenantId);
+  return json(await policyRolloutReport(ctx, t, serial));
+}
+
+export async function postPolicyRollout(ctx: Ctx, req: Request, serial: number): Promise<Response> {
+  const a = await member(ctx, req, "policy.publish");
+  if (!Number.isInteger(serial) || serial < 1) throw new HttpError(400, "bad_field", "serial");
+  const b = await readJson(req, 1024);
+  const t = await loadTenant(ctx, a.tenantId);
+  return json(await setPolicyRolloutState(ctx, t, serial, b.action, a.label));
 }
 
 export async function compliance(ctx: Ctx, req: Request): Promise<Response> {

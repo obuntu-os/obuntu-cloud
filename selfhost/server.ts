@@ -9,6 +9,7 @@ import { openDb } from "./d1.ts";
 import { makeDirAuth } from "./dirauth.ts";
 import { handleWeb, type WebCtx, type WebEnv } from "../src/web.ts";
 import { renewExpiring } from "../src/policy.ts";
+import { checkHeldRollouts } from "../src/rollout.ts";
 import { pruneExpiredArchives } from "../src/archive.ts";
 import type { R2BucketLike } from "../src/types.ts";
 
@@ -123,6 +124,7 @@ export function makeServer(cfg: ServerCfg) {
     const ctx = { env, now: Date.now(), fetchJwks: async () => ({}) };
     renewExpiring(ctx).catch(() => {});
     pruneExpiredArchives(ctx).catch(() => {});
+    checkHeldRollouts(ctx).catch(() => {});
   }, 6 * 3_600_000);
   timer.unref();
   return { server, env, db, close: () => { clearInterval(timer); server.close(); db.raw.close(); } };
