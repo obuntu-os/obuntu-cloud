@@ -35,5 +35,12 @@ CONSOLE_ISSUER = "https://example.cloudflareaccess.com"   # which OIDC_ISSUERS e
 [triggers]
 crons = ["17 */6 * * *"]                  # re-sign policies that are about to expire
 
-# Optional, phase 2: rate-limit enrolment per IP with a Durable Object or a Cloudflare WAF rule.
-# [[durable_objects.bindings]] ...
+# Optional (Workers Paid): offload device nonces and per-IP / per-session rate limits from D1 to
+# the TenantGuard Durable Object. Uncomment both blocks when deploying on a Paid plan:
+# [[durable_objects.bindings]]
+# name = "GUARD"
+# class_name = "TenantGuard"
+#
+# [[migrations]]
+# tag = "v1"
+# new_sqlite_classes = ["TenantGuard"]
