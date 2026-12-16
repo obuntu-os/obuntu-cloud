@@ -8,6 +8,7 @@ import { audit, groupsOf, iso, json, NAME_RE, parseJsonCol, readJson, RING_RE, s
 import { loadTenant, publishByo, publishService } from "./policy.ts";
 import { complianceReport, toCsv } from "./compliance.ts";
 import { createArchive, deleteArchive, getArchive, listArchives, signByoArchive } from "./archive.ts";
+import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, type SnapshotJob } from "./webhooks.ts";
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
@@ -254,6 +255,14 @@ export async function compliance(ctx: Ctx, req: Request): Promise<Response> {
 export async function archiveCompliance(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "compliance.archive");
   const b = await readJson(req, 16 * 1024);
+  const wantAsync = b.async === true || new URL(req.url).searchParams.get("async") === "1";
+  if (wantAsync && ctx.env.EVENTS_QUEUE) {
+    const { async: _a, ...params } = b;
+    void _a;
+    const job: SnapshotJob = { kind: "compliance_snapshot", tenant_id: a.tenantId, actor: a.label, params };
+    await ctx.env.EVENTS_QUEUE.send(job);
+    return json({ queued: true, note: "snapshot queued for background archival" }, 202);
+  }
   return json(await createArchive(ctx, a.tenantId, a.label, b), 201);
 }
 
@@ -304,6 +313,41 @@ export async function signComplianceArchive(ctx: Ctx, req: Request, id: string):
 export async function deleteComplianceArchive(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await member(ctx, req, "compliance.archive");
   return json(await deleteArchive(ctx, a.tenantId, id, a.label));
+}
+
+export async function createSiemWebhook(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "webhooks.manage");
+  const b = await readJson(req, 8 * 1024);
+  const res = await createWebhook(ctx, a.tenantId, b);
+  await audit(ctx, a.tenantId, a.label, "webhook.create", `${res.id} ${res.url}`);
+  return json(res, 201);
+}
+
+export async function listSiemWebhooks(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "webhooks.read");
+  return json(await listWebhooks(ctx, a.tenantId));
+}
+
+export async function patchSiemWebhook(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "webhooks.manage");
+  const b = await readJson(req, 8 * 1024);
+  const res = await patchWebhook(ctx, a.tenantId, id, b);
+  await audit(ctx, a.tenantId, a.label, "webhook.update", id);
+  return json(res);
+}
+
+export async function deleteSiemWebhook(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "webhooks.manage");
+  const res = await deleteWebhook(ctx, a.tenantId, id);
+  await audit(ctx, a.tenantId, a.label, "webhook.delete", id);
+  return json(res);
+}
+
+export async function testSiemWebhook(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "webhooks.manage");
+  const res = await testWebhook(ctx, a.tenantId, id, a.label);
+  await audit(ctx, a.tenantId, a.label, "webhook.test", `${id} status=${res.status}`);
+  return json(res);
 }
 
 export async function auditLog(ctx: Ctx, req: Request): Promise<Response> {

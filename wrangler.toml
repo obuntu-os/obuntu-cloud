@@ -58,3 +58,13 @@ crons = ["17 */6 * * *"]                  # re-sign policies that are about to e
 # [[r2_buckets]]
 # binding = "EVIDENCE_BUCKET"
 # bucket_name = "obuntu-evidence"
+
+# Optional Cloudflare Queues for async SIEM webhook fan-out and queued compliance snapshots:
+# [[queues.producers]]
+# binding = "EVENTS_QUEUE"
+# queue = "obuntu-events"
+#
+# [[queues.consumers]]
+# queue = "obuntu-events"
+# max_batch_size = 25
+# max_retries = 5

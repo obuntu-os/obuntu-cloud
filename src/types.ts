@@ -43,6 +43,22 @@ export interface R2BucketLike {
   delete(keys: string | string[]): Promise<void>;
 }
 
+// Structural Cloudflare Queues types for async SIEM webhook delivery and compliance snapshots.
+export interface QueueMessageLike<T = unknown> {
+  id?: string;
+  body: T;
+  attempts?: number;
+  ack(): void;
+  retry(options?: { delaySeconds?: number }): void;
+}
+export interface MessageBatchLike<T = unknown> {
+  queue?: string;
+  messages: readonly QueueMessageLike<T>[];
+}
+export interface QueueLike<T = unknown> {
+  send(message: T, options?: { delaySeconds?: number }): Promise<void>;
+}
+
 export interface Env {
   DB: D1Like;
   /** Optional map of dedicated per-tenant D1 databases (or `DB_<NAME>` bindings on `Env`). */
@@ -51,6 +67,8 @@ export interface Env {
   GUARD?: GuardNamespaceLike;
   /** Optional Cloudflare R2 bucket for immutable signed compliance evidence archives. */
   EVIDENCE_BUCKET?: R2BucketLike;
+  /** Optional Cloudflare Queue for async SIEM webhook fan-out and compliance snapshots. */
+  EVENTS_QUEUE?: QueueLike;
   /** base64 of 32 random bytes; wraps tenant signing keys at rest (wrangler secret). */
   MASTER_KEY: string;
   /** JSON: [{issuer, audience, jwks_uri?, name?}] */
@@ -65,6 +83,7 @@ export interface Ctx {
   env: Env;
   now: number;                       // ms since epoch (injectable for tests)
   fetchJwks: (uri: string) => Promise<unknown>;
+  sendWebhook?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 export class HttpError extends Error {

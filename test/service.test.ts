@@ -208,7 +208,8 @@ test("bring-your-own-key tenants: service holds no private key, accepts only bun
   const sig = await minisignSign(k.pkcs8, k.pubLine, utf8(body), "serial 5");
   assert.equal((await w.api("POST", "/v1/policy", a.tok, { bundle: body, signature: sig })).status, 201);
   assert.equal((await w.api("POST", "/v1/policy", a.tok, { bundle: body.replace("300", "1"), signature: sig })).data.error, "bad_signature");
-  assert.equal((await w.api("POST", "/v1/policy", a.tok, { bundle: mk(4), signature: await minisignSign(k.pkcs8, k.pubLine, utf8(mk(4)), "x") })).data.error, "serial_not_newer");
+  const older = mk(4);
+  assert.equal((await w.api("POST", "/v1/policy", a.tok, { bundle: older, signature: await minisignSign(k.pkcs8, k.pubLine, utf8(older), "x") })).data.error, "serial_not_newer");
   const other = await newSigningKey();
   const forged = mk(6);
   assert.equal((await w.api("POST", "/v1/policy", a.tok, { bundle: forged, signature: await minisignSign(other.pkcs8, other.pubLine, utf8(forged), "x") })).status, 400);
