@@ -8,6 +8,7 @@
 // Every /v1 route still checks the admin's role itself (roles.ts); nothing here grants access.
 import { b64, minisignFingerprint, randomBytes, randomId, sha256hex, timingSafeEqual, unb64url, utf8, fromUtf8 } from "./crypto.ts";
 import { adminAuth } from "./admin.ts";
+import { checkRateLimit } from "./guard.ts";
 import { handle } from "./index.ts";
 import { issuers, verifyToken, type IssuerCfg } from "./oidc.ts";
 import { CAPS, can, require_ } from "./roles.ts";
@@ -94,13 +95,10 @@ function redirect(to: string, cookiesOut: string[] = []): Response {
   return new Response(null, { status: 302, headers: h });
 }
 
-// ---- rate limit (fixed window, stored with the data so it works across Worker instances) ----
+// ---- rate limit (Durable Object `TenantGuard` when bound, otherwise D1 / SQLite) ----
 export async function rateLimit(ctx: WebCtx, key: string, limit: number, seconds: number): Promise<void> {
-  const win = Math.floor(ctx.now / (seconds * 1000));
-  const r = await ctx.env.DB.prepare("INSERT INTO rate_limits (k, win, n, at) VALUES (?,?,1,?) ON CONFLICT(k, win) DO UPDATE SET n = n + 1, at = excluded.at RETURNING n")
-    .bind(key, win, ctx.now).first<{ n: number }>();
-  if ((r?.n ?? 1) > limit) throw new HttpError(429, "rate_limited", "too many requests: wait a minute and try again");
-  if (Math.random() < 0.02) await ctx.env.DB.prepare("DELETE FROM rate_limits WHERE at < ?").bind(ctx.now - 86_400_000).run().catch(() => {});
+  const shard = key.startsWith("s:") ? `sess:${key.slice(2, 18)}` : `ip:${key.split(":")[1] ?? "-"}`;
+  await checkRateLimit(ctx, shard, key, limit, seconds);
 }
 
 // ---- sessions ----
@@ -358,7 +356,6 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
       if (!serve) throw new HttpError(404, "not_found");
       return secure(await serve(req), https);
     }
-    if (p === "/v1/enrol" && peer) await rateLimit(ctx, `enrol:${peer}`, 60, 600);
 
     // who is calling, if the browser's cookie is what identifies them
     const explicit = req.headers.get("authorization");

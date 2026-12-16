@@ -1,5 +1,6 @@
 // Obuntu Cloud: Cloudflare Worker entry. Experimental prototype.
 import { HttpError, type Ctx, type Env } from "./types.ts";
+export { TenantGuard } from "./guard.ts";
 import { json } from "./util.ts";
 import * as admin from "./admin.ts";
 import * as device from "./device.ts";
@@ -60,7 +61,7 @@ export async function handle(req: Request, env: Env, over: Partial<Ctx> = {}): P
     }
     throw pathMatched ? new HttpError(405, "method_not_allowed") : new HttpError(404, "not_found");
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.code, message: e.message }, e.status);
+    if (e instanceof HttpError) return json({ error: e.code, message: e.message }, e.status, e.status === 429 ? { "retry-after": "60" } : {});
     console.error("unhandled", e instanceof Error ? e.message : "error");     // never log request bodies
     return json({ error: "internal" }, 500);
   }
