@@ -47,7 +47,7 @@ test("self-hosted server on loopback: files, headers, directory sign-in, role-ch
     assert.equal((await fetch(url + "/healthz")).status, 200);
     const sess = await fetch(url + "/console/api/session");
     assert.equal(sess.status, 401);
-    assert.deepEqual((await sess.json()).login.directory, { realm: "CORP.EXAMPLE" });
+    assert.deepEqual((await sess.json<any>()).login.directory, { realm: "CORP.EXAMPLE" });
     assert.equal((await fetch(url + "/v1/tenant")).status, 401);
 
     const post = (body: unknown, extra: Record<string, string> = {}) => fetch(url + "/console/auth/directory", { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json", origin: url, ...extra } });
@@ -59,8 +59,8 @@ test("self-hosted server on loopback: files, headers, directory sign-in, role-ch
     const setCookie = ok.headers.getSetCookie()[0];
     assert.match(setCookie, /^obuntu_session=[^;]+; Path=\/; HttpOnly; SameSite=Strict/);
     assert.doesNotMatch(setCookie, /Secure/, "plain-http loopback only");
-    const cookie = setCookie.split(";")[0], csrf = (await ok.json()).csrf as string;
-    const me = await (await fetch(url + "/console/api/session", { headers: { cookie } })).json();
+    const cookie = setCookie.split(";")[0], csrf = (await ok.json<any>()).csrf as string;
+    const me = await (await fetch(url + "/console/api/session", { headers: { cookie } })).json<any>();
     assert.equal(me.memberships[0].role, "admin");
     assert.equal(me.memberships[0].tenant_id, a.tenant_id);
     assert.equal((await fetch(url + "/v1/tenant", { headers: { cookie } })).status, 200);

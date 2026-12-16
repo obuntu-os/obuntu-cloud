@@ -33,7 +33,7 @@ async function site(over: Partial<WebEnv> = {}, ctxOver: Partial<WebCtx> = {}) {
     assert.equal(cb.status, 302, await cb.clone().text());
     const sess = cb.headers.getSetCookie().find((c) => c.includes("obuntu_session"))!;
     const ck = sess.split(";")[0];
-    const info = await (await get("/console/api/session", { cookie: ck })).json();
+    const info = await (await get("/console/api/session", { cookie: ck })).json<any>();
     return { cookie: ck, csrf: info.csrf as string, info, setCookie: sess };
   }
   const call = (s: { cookie: string; csrf: string }, method: string, path: string, body?: unknown, extra: Record<string, string> = {}) =>
@@ -159,11 +159,11 @@ test("policy plan: [permissions] is valid, errors come back, nothing is publishe
   const s = await site();
   await newTenant(s.w, "Example Ltd", "owner1");
   const me = await s.signin("owner1");
-  const schema = await (await s.call(me, "GET", "/console/api/policy/schema")).json();
+  const schema = await (await s.call(me, "GET", "/console/api/policy/schema")).json<any>();
   assert.ok(schema.sections.some((x: { id: string }) => x.id === "permissions"));
-  const ok = await (await s.call(me, "POST", "/console/api/policy/plan", { settings: { permissions: { groups: { admin: "Obuntu Admins" }, roles: { helpdesk: { sudo: "approved", camera: false } } } } })).json();
+  const ok = await (await s.call(me, "POST", "/console/api/policy/plan", { settings: { permissions: { groups: { admin: "Obuntu Admins" }, roles: { helpdesk: { sudo: "approved", camera: false } } } } })).json<any>();
   assert.equal(ok.valid, true, JSON.stringify(ok.errors));
-  const bad = await (await s.call(me, "POST", "/console/api/policy/plan", { settings: { permissions: { groups: { root: "Obuntu Admins" } } } })).json();
+  const bad = await (await s.call(me, "POST", "/console/api/policy/plan", { settings: { permissions: { groups: { root: "Obuntu Admins" } } } })).json<any>();
   assert.equal(bad.valid, false);
   assert.equal(s.w.db.raw.prepare("SELECT count(*) n FROM policies").get()!.n, 0);
 });
@@ -181,7 +181,7 @@ test("directory sign-in: role from groups, refreshed each time; rate limited; sa
   const r = await post("bob", "pw-b");
   assert.equal(r.status, 200);
   const ck = r.headers.get("set-cookie")!.split(";")[0];
-  const info = await (await s.get("/console/api/session", { cookie: ck })).json();
+  const info = await (await s.get("/console/api/session", { cookie: ck })).json<any>();
   assert.equal(info.memberships[0].role, "auditor");
   assert.equal(info.via, "directory");
   assert.equal((await post("alice", "pw-a")).status, 200);
