@@ -38,7 +38,7 @@ self-hosted directory and, if its users are off-site, reach it through a tunnel 
  admin (browser/CLI)                                     PC (obuntu-enterprise)
    │  OIDC token (Access / Entra / Google)                 │  device key (Ed25519, root-only file)
    ▼                                                       ▼
- ┌──────────────── Cloudflare Worker  (cloud/src) ────────────────┐
+ ┌────────────────── Cloudflare Worker  (src/) ───────────────────┐
  │ /v1/tenants /v1/join-codes /v1/policy /v1/devices /v1/compliance │  admin API, one tenant per request
  │ /v1/enrol  /v1/device/policy  /v1/device/checkin  /v1/device/leave │ device API, every call signed
  └───────────────────────────── D1 (SQLite) ───────────────────────┘
@@ -121,7 +121,7 @@ certificate**: the CE+ assessor still tests a sample of devices themselves.
   issuer's JWKS, `iss`, `aud` and expiry, and maps `(issuer, sub)` to an admin with a role (`owner`, `admin`, `helpdesk`, `auditor`; the earlier read-only `viewer` is now `auditor`).
   Behind Cloudflare Access the same check is applied to `Cf-Access-Jwt-Assertion`. E-mail invitations bind to the first
   sign-in only for issuers marked `trust_email`. The service never sees a password.
-* **Administrator roles** (one table, `cloud/src/roles.ts`, checked before any handler runs):
+* **Administrator roles** (one table, `src/roles.ts`, checked before any handler runs):
 
   | | owner | admin | helpdesk | auditor |
   |---|---|---|---|---|
@@ -200,7 +200,7 @@ You need: a Cloudflare account (the Free plan is enough to try; Workers Paid for
 `wrangler`, an OIDC identity provider (or a Cloudflare Access application: its AUD tag is the `audience`), and optionally a domain.
 
 ```
-cd cloud && npm install
+npm install
 npx wrangler d1 create obuntu-cloud           # paste the database_id into wrangler.toml
 npx wrangler d1 migrations apply obuntu-cloud --remote
 openssl rand -base64 32 | npx wrangler secret put MASTER_KEY
@@ -210,7 +210,7 @@ npx wrangler deploy
 
 `wrangler.toml` in the repository holds placeholders only (`example.com`, an all-zero database id). Back up the D1 database
 (`wrangler d1 export`) and keep `MASTER_KEY` somewhere safe: without it service-signed tenant keys cannot be unwrapped.
-Local testing needs no account: `cd cloud && npm test` (Node 22+), or `npm run dev` after `npm install`.
+Local testing needs no account: `npm test` (Node 22+), or `npm run dev` after `npm install`.
 
 ## Web console (Experimental)
 
@@ -223,7 +223,7 @@ phone. It is plain HTML, CSS and JavaScript served by the service itself: no fra
 - **Sign-in:** OIDC (authorization code with PKCE) or, behind Cloudflare Access, its assertion; on a self-hosted server also
   a directory (Samba AD) user name and password. The browser only ever holds a random session cookie (`HttpOnly`,
   `SameSite=Strict`, `Secure` and `__Host-` on HTTPS); the server stores a hash of it. Sessions end after 12 hours, or 2 hours idle.
-- **Roles:** every route checks the administrator's role on the server from the one table in `cloud/src/roles.ts`
+- **Roles:** every route checks the administrator's role on the server from the one table in `src/roles.ts`
   (owner, admin, helpdesk, auditor). The page hides what a role cannot do, but hiding is only a courtesy. Policy &
   permissions has a form for the `[permissions]` section (who is Administrator, Helpdesk or User, by domain group or named user,
   what each role may do) next to a **plan** step that validates, diffs against the current policy and shows which rings get it when.
@@ -231,13 +231,13 @@ phone. It is plain HTML, CSS and JavaScript served by the service itself: no fra
   script or style, per-address and per-session rate limits, an audit entry for every sign-in and change, remote lock and wipe
   request only after typing the computer's name, nothing sensitive in `localStorage`.
 
-**Cloudflare:** `wrangler.toml` serves `cloud/console/public` as Workers Static Assets next to the API (`main = "src/worker.ts"`).
+**Cloudflare:** `wrangler.toml` serves `console/public` as Workers Static Assets next to the API (`main = "src/worker.ts"`).
 Apply migration `0003_console.sql` with the others. Nothing is deployed from this repository.
 
 **Self-hosted** (SQLite, no Cloudflare): the same code runs under Node 22.18+.
 
 ```
-sudo cloud/selfhost/obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
+sudo ./selfhost/obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
      --directory-realm CORP.EXAMPLE        # or: --oidc-issuer URL --oidc-client-id ID --owner-email you@example.com
 ```
 
@@ -245,7 +245,7 @@ It installs to `/opt/obuntu-console`, writes `/etc/obuntu-console/console.env`, 
 master key, and enables `obuntu-console.service` (hardened, listens on 127.0.0.1:8787). Put HTTPS in front (a reverse proxy,
 `TLS_CERT`/`TLS_KEY`, or a Cloudflare Tunnel). With a directory, groups decide the role: `Domain Admins` is owner,
 `Obuntu Console Admins` admin, `Obuntu Console Helpdesk` helpdesk, `Obuntu Console Auditors` auditor (override with
-`DIRECTORY_ROLES`); the role is refreshed at each sign-in. Tests: `cd cloud && npm test` covers roles, CSRF, tenant isolation,
+`DIRECTORY_ROLES`); the role is refreshed at each sign-in. Tests: `npm test` covers roles, CSRF, tenant isolation,
 the console's rendering with fixture data, and a loopback smoke test of the self-hosted server.
 
 ## Reaching a self-hosted directory from anywhere

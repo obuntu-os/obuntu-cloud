@@ -115,10 +115,10 @@ test("permissions editor: round-trips a policy and only writes what differs from
   assert.deepEqual(none.settings(), {}, "nothing included, nothing written");
   const cur = { groups: { admin: "Obuntu Admins" }, members: { helpdesk: ["sam"] }, roles: { helpdesk: { camera: false, sudo: "none" }, user: { usb_storage: false } },
     helpdesk_actions: ["diagnostics"], ssh_login_groups: ["Obuntu Admins"], ssh_keep_local_admins: false };
-  const ed = buildEditor(sections, { permissions: cur });
+  const ed: any = buildEditor(sections, { permissions: cur });
   assert.deepEqual(ed.settings().permissions, cur);
   assert.deepEqual(checkSection(sections[0], ed.settings().permissions).errors, []);
-  const boxes = ed.el.find((e) => e.tag === "input" && e.attrs["aria-label"] === "User: Use the camera");
+  const boxes = ed.el.find((e: El) => e.tag === "input" && e.attrs["aria-label"] === "User: Use the camera");
   assert.equal(boxes.length, 1);
   boxes[0].checked = false;
   assert.deepEqual(ed.settings().permissions.roles.user, { usb_storage: false, camera: false });
