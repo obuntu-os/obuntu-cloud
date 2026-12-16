@@ -10,8 +10,30 @@ export interface D1Like {
   prepare(q: string): D1Stmt;
 }
 
+// Structural Durable Object types so `TenantGuard` runs on Cloudflare Workers without runtime imports.
+export interface GuardStorageLike {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(keys: string | string[]): Promise<boolean | number>;
+  list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>>;
+  setAlarm?(scheduledTime: number): Promise<void>;
+  getAlarm?(): Promise<number | null>;
+}
+export interface GuardStateLike {
+  storage: GuardStorageLike;
+}
+export interface GuardStubLike {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+export interface GuardNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown, options?: { locationHint?: string }): GuardStubLike;
+}
+
 export interface Env {
   DB: D1Like;
+  /** Optional Durable Object namespace (`TenantGuard`) for per-tenant nonces and rate limits. */
+  GUARD?: GuardNamespaceLike;
   /** base64 of 32 random bytes; wraps tenant signing keys at rest (wrangler secret). */
   MASTER_KEY: string;
   /** JSON: [{issuer, audience, jwks_uri?, name?}] */

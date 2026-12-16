@@ -1,6 +1,7 @@
 // Device side of the API: enrolment with a one-time join code, signed requests, policy fetch,
 // check-in (inventory + security checks, no personal data), leave.
 import { ed25519Verify, minisignFingerprint, normaliseCode, randomId, sha256hex, unb64, utf8 } from "./crypto.ts";
+import { checkRateLimit, consumeNonce } from "./guard.ts";
 import { HttpError, type Ctx } from "./types.ts";
 import { audit, HOST_RE, json, parseJsonCol, readJson, str } from "./util.ts";
 import { loadTenant, selectPolicy, type DeviceRow } from "./policy.ts";
@@ -16,6 +17,8 @@ export const signingString = (method: string, pathQuery: string, ts: string, non
   `OBUNTU1\n${method}\n${pathQuery}\n${ts}\n${nonce}\n${bodyHash}\n${deviceId}`;
 
 export async function enrol(ctx: Ctx, req: Request): Promise<Response> {
+  const peer = req.headers.get("cf-connecting-ip") ?? "";
+  if (peer) await checkRateLimit(ctx, `ip:${peer}`, `enrol:${peer}`, 60, 600);
   const b = await readJson(req, 8 * 1024);
   const code = normaliseCode(String(b.code ?? ""));
   if (code.length !== 16) throw new HttpError(403, "invalid_code");
@@ -60,10 +63,7 @@ export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promi
   try { sigBytes = unb64(sig); } catch { throw new HttpError(401, "unauthenticated"); }
   if (!(await ed25519Verify(unb64(d.pubkey), sigBytes, utf8(msg)))) throw new HttpError(401, "unauthenticated");
   if (d.status !== "active") throw new HttpError(401, "device_revoked", "this device was removed by an administrator");
-  try {
-    await ctx.env.DB.prepare("INSERT INTO nonces (device_id, nonce, ts) VALUES (?,?,?)").bind(deviceId, nonce, Number(ts)).run();
-  } catch { throw new HttpError(401, "replay"); }
-  await ctx.env.DB.prepare("DELETE FROM nonces WHERE device_id=? AND ts<?").bind(deviceId, ctx.now - 2 * SKEW_MS).run();
+  await consumeNonce(ctx, d.tenant_id, deviceId, nonce, Number(ts), 2 * SKEW_MS);
   return d;
 }
 

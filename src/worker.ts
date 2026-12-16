@@ -1,8 +1,8 @@
 // Cloudflare Worker entry with the web console: API (src/index.ts) + browser sign-in/sessions (src/web.ts).
 // Static files (console/public) are served by Workers Static Assets (wrangler.toml [assets]).
-import { handleWeb, type WebEnv } from "./web.ts";
+import { handleWeb, fetchJsonCached, type WebEnv } from "./web.ts";
 import { renewExpiring } from "./policy.ts";
-import { fetchJsonCached } from "./web.ts";
+export { TenantGuard } from "./guard.ts";
 
 export default {
   fetch: (req: Request, env: WebEnv) => handleWeb(req, env),
