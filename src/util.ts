@@ -1,5 +1,6 @@
 import { HttpError } from "./types.ts";
-import type { Ctx } from "./types.ts";
+import type { Ctx, D1Like } from "./types.ts";
+import { tenantDbById } from "./tenancy.ts";
 
 export function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -39,8 +40,12 @@ export function groupsOf(v: unknown, field = "groups"): string[] {
   return v.map((g) => str(g, field, GROUP_RE));
 }
 
-export async function audit(ctx: Ctx, tenantId: string, actor: string, action: string, detail = "") {
-  await ctx.env.DB.prepare("INSERT INTO audit (tenant_id, at, actor, action, detail) VALUES (?,?,?,?,?)")
+export async function audit(ctx: Ctx, tenantId: string, actor: string, action: string, detail = "", dbOver?: D1Like) {
+  let db = dbOver;
+  if (!db) {
+    try { db = (await tenantDbById(ctx, tenantId)).db; } catch { db = ctx.env.DB; }
+  }
+  await db.prepare("INSERT INTO audit (tenant_id, at, actor, action, detail) VALUES (?,?,?,?,?)")
     .bind(tenantId, ctx.now, actor.slice(0, 120), action, detail.slice(0, 300)).run();
 }
 

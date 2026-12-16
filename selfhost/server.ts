@@ -15,6 +15,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 
 export interface ServerCfg {
   db: string; publicDir: string; migrations: string; masterKeyFile: string; publicUrl: string;
+  tenantDbs?: Record<string, string>;
   listen?: string; port?: number; tlsCert?: string; tlsKey?: string; trustProxy?: "none" | "cloudflare" | "xff";
   env?: Partial<WebEnv>; dirAuth?: WebCtx["dirAuth"]; http?: WebCtx["http"];
 }
@@ -23,10 +24,11 @@ export function cfgFromEnv(e: NodeJS.ProcessEnv): ServerCfg {
   const need = (k: string) => { const v = e[k]; if (!v) throw new Error(`${k} is not set`); return v; };
   const here = resolve(import.meta.dirname, "..");
   const realm = e.DIRECTORY_REALM;
+  const tenantDbs = e.OBUNTU_CONSOLE_TENANT_DBS ? (JSON.parse(e.OBUNTU_CONSOLE_TENANT_DBS) as Record<string, string>) : undefined;
   return {
     db: need("OBUNTU_CONSOLE_DB"), masterKeyFile: need("OBUNTU_CONSOLE_MASTER_KEY_FILE"), publicUrl: need("PUBLIC_URL"),
     publicDir: e.OBUNTU_CONSOLE_PUBLIC ?? join(here, "console/public"), migrations: e.OBUNTU_CONSOLE_MIGRATIONS ?? join(here, "migrations"),
-    listen: e.LISTEN ?? "127.0.0.1", port: Number(e.PORT ?? 8787), tlsCert: e.TLS_CERT, tlsKey: e.TLS_KEY,
+    tenantDbs, listen: e.LISTEN ?? "127.0.0.1", port: Number(e.PORT ?? 8787), tlsCert: e.TLS_CERT, tlsKey: e.TLS_KEY,
     trustProxy: (e.TRUST_PROXY as ServerCfg["trustProxy"]) ?? "none",
     env: { OIDC_ISSUERS: e.OIDC_ISSUERS ?? "[]", OIDC_CLIENT_SECRET: e.OIDC_CLIENT_SECRET, CONSOLE_ISSUER: e.CONSOLE_ISSUER,
       DIRECTORY_REALM: realm, DIRECTORY_ROLES: e.DIRECTORY_ROLES, DIRECTORY_TENANT: e.DIRECTORY_TENANT, ALLOW_SIGNUP: "0" },
@@ -47,8 +49,11 @@ function staticFile(root: string, urlPath: string): Response {
 
 export function makeServer(cfg: ServerCfg) {
   const db = openDb(cfg.db, cfg.migrations);
+  const tenantDbs = cfg.tenantDbs
+    ? Object.fromEntries(Object.entries(cfg.tenantDbs).map(([k, p]) => [k, openDb(p, cfg.migrations)]))
+    : undefined;
   const master = readFileSync(cfg.masterKeyFile, "utf8").trim();
-  const env: WebEnv = { DB: db, MASTER_KEY: master, OIDC_ISSUERS: "[]", PUBLIC_URL: cfg.publicUrl, ...cfg.env };
+  const env: WebEnv = { DB: db, ...(tenantDbs ? { TENANT_DBS: tenantDbs } : {}), MASTER_KEY: master, OIDC_ISSUERS: "[]", PUBLIC_URL: cfg.publicUrl, ...cfg.env };
   const root = resolve(cfg.publicDir);
   const base = new URL(cfg.publicUrl);
   const handler = async (req: IncomingMessage, res: ServerResponse) => {

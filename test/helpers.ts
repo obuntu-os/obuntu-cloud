@@ -1,14 +1,16 @@
 // Test harness: the real Worker code against a node:sqlite database that speaks the D1 API.
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { b64, ed25519Generate, ed25519Sign, normaliseCode, sha256hex, utf8 } from "../src/crypto.ts";
 import { handle } from "../src/index.ts";
 import { signingString } from "../src/device.ts";
-import type { D1Like, D1Stmt, Env } from "../src/types.ts";
+import { TenantGuard } from "../src/guard.ts";
+import type { D1Like, D1Stmt, Env, GuardNamespaceLike, GuardStorageLike } from "../src/types.ts";
 
 export function makeDb(): D1Like & { raw: DatabaseSync } {
   const raw = new DatabaseSync(":memory:");
-  for (const f of ["0001_init.sql", "0002_roles.sql", "0003_console.sql"]) raw.exec(readFileSync(`${import.meta.dirname}/../migrations/${f}`, "utf8"));
+  const dir = `${import.meta.dirname}/../migrations`;
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".sql")).sort()) raw.exec(readFileSync(`${dir}/${f}`, "utf8"));
   const mk = (q: string, params: unknown[] = []): D1Stmt => ({
     bind: (...v) => mk(q, v),
     first: async <T>() => (raw.prepare(q).get(...(params as never[])) as T | undefined) ?? null,
@@ -103,4 +105,47 @@ export class FakeDevice {
     let data: any = text; try { data = JSON.parse(text); } catch { /* 204 */ }
     return { status: r.status, data };
   }
+}
+
+class MemGuardStorage implements GuardStorageLike {
+  data = new Map<string, unknown>();
+  alarmAt: number | null = null;
+  async get<T = unknown>(key: string): Promise<T | undefined> { return this.data.get(key) as T | undefined; }
+  async put(key: string, value: unknown): Promise<void> { this.data.set(key, structuredClone(value)); }
+  async delete(keys: string | string[]): Promise<number> {
+    const list = Array.isArray(keys) ? keys : [keys];
+    let n = 0; for (const k of list) if (this.data.delete(k)) n++; return n;
+  }
+  async list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>> {
+    const out = new Map<string, T>();
+    for (const [k, v] of this.data.entries()) if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, structuredClone(v) as T);
+    return out;
+  }
+  async setAlarm(scheduledTime: number): Promise<void> { this.alarmAt = scheduledTime; }
+  async getAlarm(): Promise<number | null> { return this.alarmAt; }
+}
+
+export function makeGuardNamespace() {
+  const stores = new Map<string, MemGuardStorage>();
+  const objects = new Map<string, TenantGuard>();
+  const hints = new Map<string, string | undefined>();
+  const getObj = (name: string) => {
+    let store = stores.get(name);
+    if (!store) { store = new MemGuardStorage(); stores.set(name, store); }
+    let obj = objects.get(name);
+    if (!obj) { obj = new TenantGuard({ storage: store }); objects.set(name, obj); }
+    return obj;
+  };
+  const ns: GuardNamespaceLike = {
+    idFromName: (name: string) => name,
+    get: (id: unknown, options?: { locationHint?: string }) => {
+      const name = String(id);
+      if (options?.locationHint) hints.set(name, options.locationHint);
+      return {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          getObj(name).fetch(input instanceof Request ? input : new Request(String(input), init)),
+      };
+    },
+  };
+  return { ns, stores, objects, hints, evictMemory: () => objects.clear() };
 }

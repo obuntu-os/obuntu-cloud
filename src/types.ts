@@ -28,10 +28,15 @@ export interface GuardStubLike {
 export interface GuardNamespaceLike {
   idFromName(name: string): unknown;
   get(id: unknown, options?: { locationHint?: string }): GuardStubLike;
+  jurisdiction?(j: "eu" | "fedramp"): GuardNamespaceLike;
 }
+
+export type Jurisdiction = "global" | "eu" | "uk" | "us" | "fedramp";
 
 export interface Env {
   DB: D1Like;
+  /** Optional map of dedicated per-tenant D1 databases (or `DB_<NAME>` bindings on `Env`). */
+  TENANT_DBS?: Record<string, D1Like>;
   /** Optional Durable Object namespace (`TenantGuard`) for per-tenant nonces and rate limits. */
   GUARD?: GuardNamespaceLike;
   /** base64 of 32 random bytes; wraps tenant signing keys at rest (wrangler secret). */

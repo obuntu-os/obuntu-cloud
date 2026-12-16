@@ -18,6 +18,7 @@ add("POST", "/v1/device/leave", device.leave);
 
 add("POST", "/v1/tenants", admin.createTenant);
 add("GET", "/v1/tenant", admin.tenantInfo);
+add("PATCH", "/v1/tenant", admin.patchTenant);
 add("PUT", "/v1/tenant/rings", admin.setRings);
 add("POST", "/v1/admins", admin.addAdmin);
 add("GET", "/v1/admins", admin.listAdmins);

@@ -2,7 +2,8 @@
 // (enterprise/policy.py): a JSON bundle + a minisign signature, verified on the device against
 // the tenant key it pinned at enrolment. The service never re-serialises a stored bundle.
 import { minisignSign, minisignVerify, unwrapKey, utf8 } from "./crypto.ts";
-import { HttpError, type Ctx } from "./types.ts";
+import { tenantDb } from "./tenancy.ts";
+import { HttpError, type Ctx, type D1Like, type Jurisdiction } from "./types.ts";
 import { audit, iso, parseJsonCol, str, targeted } from "./util.ts";
 
 // Section names the device engine knows (enterprise/policy.py SCHEMA_KEYS). Values are validated
@@ -11,8 +12,9 @@ export const SECTIONS = ["lock", "screen", "usb", "firewall", "apt", "ai", "voic
 const DAY = 86_400_000;
 
 export interface Tenant {
-  id: string; name: string; signing_mode: "service" | "byo"; signing_pub: string;
+  id: string; name: string; created_at?: number; signing_mode: "service" | "byo"; signing_pub: string;
   signing_priv: string | null; rings: string; next_serial: number;
+  jurisdiction?: Jurisdiction; db_binding?: string | null;
 }
 
 export async function loadTenant(ctx: Ctx, id: string): Promise<Tenant> {
@@ -50,8 +52,9 @@ export async function publishService(ctx: Ctx, t: Tenant, body: Record<string, u
   if (text.length > 900 * 1024) throw new HttpError(413, "too_large");
   const priv = await unwrapKey(ctx.env.MASTER_KEY, t.signing_priv, t.id);
   const sig = await minisignSign(priv, t.signing_pub, utf8(text), `obuntu-cloud tenant=${t.id} serial=${serial}`);
-  await store(ctx, t.id, serial, text, sig, targets, Date.parse(bundle.expires), by);
-  await audit(ctx, t.id, by, "policy.publish", `serial ${serial}`);
+  const db = await tenantDb(ctx, t);
+  await store(db, ctx.now, t.id, serial, text, sig, targets, Date.parse(bundle.expires), by);
+  await audit(ctx, t.id, by, "policy.publish", `serial ${serial}`, db);
   return { serial, expires: bundle.expires };
 }
 
@@ -69,11 +72,12 @@ export async function publishByo(ctx: Ctx, t: Tenant, body: Record<string, unkno
   const expires = Date.parse(String(b.expires));
   if (!(expires > ctx.now)) throw new HttpError(400, "bad_bundle", "expires must be in the future");
   const targets = groupsOfTargets(b.targets);
-  const last = await ctx.env.DB.prepare("SELECT MAX(serial) AS m FROM policies WHERE tenant_id=?").bind(t.id).first<{ m: number | null }>();
+  const db = await tenantDb(ctx, t);
+  const last = await db.prepare("SELECT MAX(serial) AS m FROM policies WHERE tenant_id=?").bind(t.id).first<{ m: number | null }>();
   if (last?.m && (serial as number) <= last.m) throw new HttpError(409, "serial_not_newer", `serial must be higher than ${last.m}`);
-  await store(ctx, t.id, serial as number, text, sig, targets, expires, by);
+  await store(db, ctx.now, t.id, serial as number, text, sig, targets, expires, by);
   await ctx.env.DB.prepare("UPDATE tenants SET next_serial = MAX(next_serial, ?) WHERE id=?").bind((serial as number) + 1, t.id).run();
-  await audit(ctx, t.id, by, "policy.publish.byo", `serial ${serial}`);
+  await audit(ctx, t.id, by, "policy.publish.byo", `serial ${serial}`, db);
   return { serial, expires: iso(expires) };
 }
 
@@ -88,9 +92,9 @@ function groupsOfAny(v: unknown): string[] {
   return v as string[];
 }
 
-async function store(ctx: Ctx, tenantId: string, serial: number, body: string, sig: string, targets: string[], expires: number, by: string) {
-  await ctx.env.DB.prepare("INSERT INTO policies (tenant_id, serial, body, signature, targets, created_at, expires_at, created_by) VALUES (?,?,?,?,?,?,?,?)")
-    .bind(tenantId, serial, body, sig, JSON.stringify(targets), ctx.now, expires, by.slice(0, 120)).run();
+async function store(db: D1Like, now: number, tenantId: string, serial: number, body: string, sig: string, targets: string[], expires: number, by: string) {
+  await db.prepare("INSERT INTO policies (tenant_id, serial, body, signature, targets, created_at, expires_at, created_by) VALUES (?,?,?,?,?,?,?,?)")
+    .bind(tenantId, serial, body, sig, JSON.stringify(targets), now, expires, by.slice(0, 120)).run();
 }
 
 export interface DeviceRow { id: string; tenant_id: string; hostname: string; ring: string; groups: string }
@@ -100,7 +104,8 @@ export async function selectPolicy(ctx: Ctx, t: Tenant, d: DeviceRow, have: numb
   const rings = parseJsonCol<Record<string, number>>(t.rings, { standard: 0 });
   const delayMs = (rings[d.ring] ?? 0) * 3_600_000;
   const groups = parseJsonCol<string[]>(d.groups, []);
-  const { results } = await ctx.env.DB.prepare(
+  const db = await tenantDb(ctx, t);
+  const { results } = await db.prepare(
     "SELECT serial, body, signature, targets, created_at FROM policies WHERE tenant_id=? AND serial>? AND expires_at>? ORDER BY serial DESC LIMIT 50")
     .bind(d.tenant_id, have, ctx.now).all<{ serial: number; body: string; signature: string; targets: string; created_at: number }>();
   for (const p of results) {
@@ -116,7 +121,8 @@ export async function renewExpiring(ctx: Ctx): Promise<number> {
   const { results } = await ctx.env.DB.prepare("SELECT * FROM tenants WHERE signing_mode='service'").all<Tenant>();
   let n = 0;
   for (const t of results) {
-    const p = await ctx.env.DB.prepare("SELECT serial, body, expires_at FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 1")
+    const db = await tenantDb(ctx, t);
+    const p = await db.prepare("SELECT serial, body, expires_at FROM policies WHERE tenant_id=? ORDER BY serial DESC LIMIT 1")
       .bind(t.id).first<{ serial: number; body: string; expires_at: number }>();
     if (!p || p.expires_at - ctx.now > 7 * DAY) continue;
     const old = JSON.parse(p.body) as Record<string, unknown>;
