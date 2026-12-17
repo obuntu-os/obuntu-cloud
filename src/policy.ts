@@ -2,6 +2,7 @@
 // (enterprise/policy.py): a JSON bundle + a minisign signature, verified on the device against
 // the tenant key it pinned at enrolment. The service never re-serialises a stored bundle.
 import { minisignSign, minisignVerify, unwrapKey, utf8 } from "./crypto.ts";
+import { checkSection, POLICY_SCHEMA } from "./policy-schema.ts";
 import { evaluateRings, loadActiveFleet, parseRingGate, type RolloutState } from "./rollout.ts";
 import { tenantDb } from "./tenancy.ts";
 import { HttpError, type Ctx, type D1Like, type Jurisdiction } from "./types.ts";
@@ -9,7 +10,7 @@ import { audit, iso, parseJsonCol, str, targeted } from "./util.ts";
 
 // Section names the device engine knows (enterprise/policy.py SCHEMA_KEYS). Values are validated
 // authoritatively on the device; the service only refuses the obviously wrong.
-export const SECTIONS = ["lock", "screen", "usb", "firewall", "apt", "ai", "voice", "browser", "wifi_8021x", "permissions"];
+export const SECTIONS = ["lock", "screen", "usb", "firewall", "apt", "flatpak", "snap", "ai", "voice", "browser", "wifi_8021x", "permissions"];
 const DAY = 86_400_000;
 
 export interface Tenant {
@@ -42,6 +43,13 @@ export async function publishService(ctx: Ctx, t: Tenant, body: Record<string, u
   for (const [k, v] of Object.entries(given)) {
     if (!SECTIONS.includes(k)) throw new HttpError(400, "unknown_section", `unknown policy section ${k}`);
     if (!v || typeof v !== "object" || Array.isArray(v)) throw new HttpError(400, "bad_field", `[${k}] must be a table`);
+    if (k === "flatpak" || k === "snap") {
+      const sec = POLICY_SCHEMA.find((s) => s.id === k);
+      if (sec) {
+        const errs = checkSection(sec, v as Record<string, unknown>).errors;
+        if (errs.length) throw new HttpError(400, "bad_field", errs[0]);
+      }
+    }
     sections[k] = v;
   }
   const serial = await takeSerial(ctx, t.id);
