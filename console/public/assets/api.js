@@ -43,4 +43,18 @@ export async function directoryLogin(username, password) {
   const r = await api("POST", "/console/auth/directory", { username, password });
   state.csrf = r.csrf;
 }
+export async function passwordLogin(email, password) {
+  const r = await api("POST", "/console/auth/password", { email, password });
+  state.csrf = r.csrf;
+}
+export async function signupCompany(payload) {
+  const r = await api("POST", "/console/auth/signup", payload);
+  state.csrf = r.csrf;
+  return r;
+}
+export async function acceptInvite(payload) {
+  const r = await api("POST", "/console/auth/accept-invite", payload);
+  state.csrf = r.csrf;
+  return r;
+}
 export async function logout() { await api("POST", "/console/auth/logout", {}); state.csrf = ""; }

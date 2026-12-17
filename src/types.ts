@@ -74,6 +74,7 @@ export interface Env {
   /** JSON: [{issuer, audience, jwks_uri?, name?}] */
   OIDC_ISSUERS: string;
   ALLOW_SIGNUP?: string;
+  SAAS_MODE?: string;
   PUBLIC_URL?: string;
 }
 
