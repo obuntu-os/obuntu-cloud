@@ -1,6 +1,6 @@
 {
   "name": "obuntu-cloud",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Obuntu Cloud: device-management, signed-policy, compliance evidence, SCIM 2.0, and Enterprise Center web console for Cloudflare Workers + D1 or self-hosted SQLite",
   "type": "module",
@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "selfhost": "node selfhost/server.ts",
     "selfhost:setup": "node selfhost/setup.ts",
+    "build:deb": "bash scripts/build-console-deb.sh",
     "dev": "wrangler dev --local --persist-to .wrangler/state",
     "migrate:local": "wrangler d1 migrations apply obuntu-cloud --local",
     "deploy": "echo 'Deploying is the owner decision: see docs/OBUNTU-CLOUD.md (Deploying)' && exit 1"

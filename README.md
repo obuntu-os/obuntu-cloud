@@ -25,6 +25,7 @@ Requires Node.js 22+ (with built-in `--experimental-sqlite` and test runner; zer
 ```bash
 npm test
 npm run typecheck
+npm run build:deb   # builds build/debs/obuntu-console_<version>_all.deb for the obuntu.dev APT repository
 ```
 
 ## Documentation
