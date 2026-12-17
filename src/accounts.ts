@@ -92,6 +92,8 @@ export async function signupCompany(ctx: Ctx, body: Record<string, unknown>): Pr
 
   const existing = await ctx.env.DB.prepare("SELECT id FROM accounts WHERE email=?").bind(email).first<{ id: string }>();
   if (existing) throw new HttpError(409, "email_exists", "An account with this email already exists. Sign in instead.");
+  const countRow = await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM accounts").first<{ n: number }>();
+  const isFirstUser = (countRow?.n ?? 0) === 0 ? 1 : 0;
 
   const pwHash = await hashPassword(password);
   const accountId = randomId();
@@ -101,8 +103,8 @@ export async function signupCompany(ctx: Ctx, body: Record<string, unknown>): Pr
   const plan: PlanSpec["id"] = isSaasMode(ctx.env) ? "free" : "selfhost";
   const seatLimit = PLANS[plan].seat_limit;
 
-  await ctx.env.DB.prepare("INSERT INTO accounts (id, email, name, password_hash, created_at) VALUES (?,?,?,?,?)")
-    .bind(accountId, email, name, pwHash, ctx.now).run();
+  await ctx.env.DB.prepare("INSERT INTO accounts (id, email, name, password_hash, created_at, is_platform_admin) VALUES (?,?,?,?,?,?)")
+    .bind(accountId, email, name, pwHash, ctx.now, isFirstUser).run();
   await ctx.env.DB.prepare(
     "INSERT INTO tenants (id, name, created_at, signing_mode, signing_pub, signing_priv, jurisdiction, plan, seat_limit, billing_email) VALUES (?,?,?,?,?,?,?,?,?,?)",
   ).bind(tenantId, company, ctx.now, "service", k.pubLine, priv, jurisdiction, plan, seatLimit, email).run();
