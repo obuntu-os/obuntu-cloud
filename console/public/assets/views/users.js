@@ -1,4 +1,4 @@
-import { h, field, table, pill, stat, ts, toast, confirmTyped, banner, clear, groupsOf, card, icon, btn, copyBtn } from "../dom.js";
+import { h, field, table, pill, stat, ts, toast, confirmTyped, banner, clear, groupsOf, card, icon, btn, copyBtn, download } from "../dom.js";
 import { api } from "../api.js";
 export const title = "Users & groups";
 export const subtitle = "Console administrators, directory and SCIM groups, and automated provisioning.";
@@ -143,7 +143,29 @@ export async function view(app) {
       }, { cls: t.suspended ? "sm" : "danger sm" }) }],
     platform.tenants, { label: "All organisations", empty: "No organisations yet." })) : null;
 
-  return h("div", { class: "stack-y" }, strip, platformCard, planCard, adminsCard, invitesCard, groupsCard, scimCard);
+  // GDPR, Post-Quantum Backups (ML-KEM-768 + ML-DSA-65), and Consent-Gated Support Access
+  const gdprCard = app.can("tenant.manage") ? card("GDPR, post-quantum backups & support privacy", { icon: "compliance",
+    sub: "ML-KEM-768 + AES-256-GCM encrypted backups signed with ML-DSA-65. Platform operators cannot view your devices or policies unless you explicitly grant time-limited support access." },
+    h("div", { class: "row" },
+      btn("Export GDPR data (JSON)", async () => {
+        try { const r = await api("GET", "/v1/tenant/gdpr/export"); download("obuntu-gdpr-export.json", "application/json", JSON.stringify(r, null, 2)); toast("GDPR export downloaded"); } catch (e) { toast(e.message, true); }
+      }, { icon: "download" }),
+      btn("Download PQ encrypted backup", async () => {
+        try { const r = await api("POST", "/v1/tenant/backup", {}); download("obuntu-pq-backup.json", "application/json", JSON.stringify(r, null, 2)); toast("ML-KEM-768 + ML-DSA-65 backup downloaded"); } catch (e) { toast(e.message, true); }
+      }, { icon: "lock" }),
+      btn("Grant 24h support access", async () => {
+        try { await api("POST", "/v1/tenant/support-grant", { hours: 24 }); toast("24h support access granted (audited)"); } catch (e) { toast(e.message, true); }
+      }, {}),
+      btn("Revoke support access", async () => {
+        try { await api("DELETE", "/v1/tenant/support-grant"); toast("Support access revoked"); } catch (e) { toast(e.message, true); }
+      }, {}),
+      btn("Erase organisation (GDPR Art. 17)", async () => {
+        if (!(await confirmTyped({ title: `Erase ${app.tenant.name}?`, word: app.tenant.name, action: "Erase all data",
+          body: h("p", {}, "Cryptographically shreds all signing keys and permanently deletes all devices, policies, archives, and audit logs.") }))) return;
+        try { await api("DELETE", "/v1/tenant/gdpr/erase", { confirm: app.tenant.name }); toast("Organisation erased"); location.hash = ""; app.refresh(); } catch (e) { toast(e.message, true); }
+      }, { cls: "danger" }))) : null;
+
+  return h("div", { class: "stack-y" }, strip, platformCard, planCard, gdprCard, adminsCard, invitesCard, groupsCard, scimCard);
 }
 function roleSel(app, a) {
   const s = h("select", { class: "sm", "aria-label": `Role of ${a.email || a.id}` }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === norm(a.role) }, t)));

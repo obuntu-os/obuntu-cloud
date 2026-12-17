@@ -14,6 +14,7 @@ import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, 
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 import { createInvite, getTenantPlan, listInvites, patchTenantPlan, revokeInvite } from "./accounts.ts";
 import { createCheckoutSession } from "./billing.ts";
+import { createPqBackup, eraseTenantData, exportTenantData, grantSupportAccess, revokeSupportAccess } from "./gdpr.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
 
@@ -541,4 +542,33 @@ export async function createBillingCheckout(ctx: Ctx, req: Request): Promise<Res
   const a = await member(ctx, req, "tenant.manage");
   const b = await readJson(req, 4 * 1024);
   return json(await createCheckoutSession(ctx, a.tenantId, a.label, b), 201);
+}
+
+export async function gdprExport(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  return json(await exportTenantData(ctx, a.tenantId, a.label));
+}
+
+export async function gdprErase(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b = await readJson(req, 4 * 1024);
+  return json(await eraseTenantData(ctx, a.tenantId, a.label, String(b.confirm ?? "")));
+}
+
+export async function pqBackup(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b: Record<string, unknown> = await readJson(req, 16 * 1024).catch(() => ({}));
+  const kemPub = typeof b.recipient_kem_pubkey === "string" && b.recipient_kem_pubkey.trim() ? b.recipient_kem_pubkey.trim() : undefined;
+  return json(await createPqBackup(ctx, a.tenantId, a.label, kemPub), 201);
+}
+
+export async function grantSupport(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b: Record<string, unknown> = await readJson(req, 1024).catch(() => ({}));
+  return json(await grantSupportAccess(ctx, a.tenantId, a.label, b.hours === undefined ? 24 : Number(b.hours)));
+}
+
+export async function revokeSupport(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  return json(await revokeSupportAccess(ctx, a.tenantId, a.label));
 }

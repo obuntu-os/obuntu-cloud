@@ -6,15 +6,20 @@ import { currentMonth, FREE_DEVICE_ALLOWANCE, PLANS, type PlanSpec } from "./acc
 import { HttpError, type Actor, type Ctx, type Env } from "./types.ts";
 import { audit, iso, json, readJson } from "./util.ts";
 
-export function isPlatformAdmin(env: Env, actor: Actor | null | undefined): boolean {
-  if (!actor?.email || !env.PLATFORM_ADMIN_EMAILS) return false;
-  const allow = env.PLATFORM_ADMIN_EMAILS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-  return allow.includes(actor.email.toLowerCase());
+export async function isPlatformAdmin(ctx: Ctx, actor: Actor | null | undefined): Promise<boolean> {
+  if (!actor) return false;
+  if (actor.email && ctx.env.PLATFORM_ADMIN_EMAILS) {
+    const allow = ctx.env.PLATFORM_ADMIN_EMAILS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (allow.includes(actor.email.toLowerCase())) return true;
+  }
+  const acc = await ctx.env.DB.prepare("SELECT is_platform_admin FROM accounts WHERE id=? OR email=?")
+    .bind(actor.sub, (actor.email || "").toLowerCase()).first<{ is_platform_admin: number }>();
+  return acc?.is_platform_admin === 1;
 }
 
 async function requirePlatformAdmin(ctx: Ctx, req: Request): Promise<Actor> {
   const actor = await actorFromRequest(req, ctx);
-  if (!isPlatformAdmin(ctx.env, actor)) throw new HttpError(403, "platform_admin_only", "Platform operator access required.");
+  if (!(await isPlatformAdmin(ctx, actor))) throw new HttpError(403, "platform_admin_only", "Platform operator access required.");
   return actor;
 }
 
@@ -22,8 +27,8 @@ export async function listPlatformTenants(ctx: Ctx, req: Request): Promise<Respo
   await requirePlatformAdmin(ctx, req);
   const month = currentMonth(ctx.now);
   const { results: tenants } = await ctx.env.DB.prepare(
-    "SELECT id, name, plan, seat_limit, billing_email, jurisdiction, created_at, suspended_at FROM tenants ORDER BY created_at DESC LIMIT 500",
-  ).all<{ id: string; name: string; plan: string; seat_limit: number | null; billing_email: string | null; jurisdiction: string; created_at: number; suspended_at: number | null }>();
+    "SELECT id, name, plan, seat_limit, billing_email, jurisdiction, created_at, suspended_at, support_grant_until, max_checkins_month FROM tenants ORDER BY created_at DESC LIMIT 500",
+  ).all<{ id: string; name: string; plan: string; seat_limit: number | null; billing_email: string | null; jurisdiction: string; created_at: number; suspended_at: number | null; support_grant_until: number | null; max_checkins_month: number | null }>();
 
   const out = [];
   for (const t of tenants) {
@@ -33,14 +38,30 @@ export async function listPlatformTenants(ctx: Ctx, req: Request): Promise<Respo
     const active = devRow?.n ?? 0;
     out.push({
       id: t.id, name: t.name, plan: t.plan, seat_limit: t.seat_limit,
+      max_checkins_month: t.max_checkins_month ?? null,
       billing_email: t.billing_email, jurisdiction: t.jurisdiction,
       created_at: iso(t.created_at), suspended: Boolean(t.suspended_at),
+      support_granted: Boolean(t.support_grant_until && t.support_grant_until > ctx.now),
+      support_grant_until: t.support_grant_until && t.support_grant_until > ctx.now ? iso(t.support_grant_until) : null,
       admins: admRow?.n ?? 0, active_devices: active,
       billable_devices: Math.max(0, active - FREE_DEVICE_ALLOWANCE),
       usage: { month, checkins: usgRow?.checkins ?? 0, webhook_deliveries: usgRow?.webhook_deliveries ?? 0, archive_bytes: usgRow?.archive_bytes ?? 0 },
     });
   }
   return json({ month, free_devices: FREE_DEVICE_ALLOWANCE, tenants: out });
+}
+
+export async function getPlatformSupportDiagnostics(ctx: Ctx, req: Request, tenantId: string): Promise<Response> {
+  const actor = await requirePlatformAdmin(ctx, req);
+  const t = await ctx.env.DB.prepare("SELECT id, name, support_grant_until, support_grant_by FROM tenants WHERE id=?")
+    .bind(tenantId).first<{ id: string; name: string; support_grant_until: number | null; support_grant_by: string | null }>();
+  if (!t) throw new HttpError(404, "no_tenant");
+  if (!t.support_grant_until || t.support_grant_until <= ctx.now)
+    throw new HttpError(403, "support_consent_required", "This organisation has not granted active support access.");
+  const { results: devices } = await ctx.env.DB.prepare("SELECT id, ring, status, key_type, identity_mode, last_seen FROM devices WHERE tenant_id=? LIMIT 200")
+    .bind(tenantId).all();
+  await audit(ctx, tenantId, `platform:${actor.email}`, "platform.support.inspect", `granted by ${t.support_grant_by}`);
+  return json({ tenant_id: t.id, name: t.name, grant_until: iso(t.support_grant_until), devices });
 }
 
 export async function patchPlatformTenant(ctx: Ctx, req: Request, tenantId: string): Promise<Response> {
