@@ -2,18 +2,19 @@ import { h, field, table, pill, when, toast, banner, clear, confirmTyped } from 
 import { api } from "../api.js";
 export const title = "Diagnostics";
 export async function view(app) {
-  const rep = app.can("compliance.read") ? await app.data.compliance() : null;
+  const [rep, events, hooks, health] = await Promise.all([
+    app.can("compliance.read") ? app.data.compliance() : null,
+    app.can("audit.read") ? app.data.audit() : [],
+    app.can("webhooks.read") ? app.data.webhooks().catch(() => []) : [],
+    api("GET", "/healthz").then(() => "ok", () => "unreachable"),
+  ]);
   const failing = new Map();
   for (const d of rep?.devices || []) if (d.status === "active") for (const c of d.failed_checks) failing.set(c, [...(failing.get(c) || []), d]);
-  const events = app.can("audit.read") ? await app.data.audit() : [];
-  const hooks = app.can("webhooks.read") ? await app.data.webhooks().catch(() => []) : [];
   const q = h("input", { type: "search", placeholder: "Filter the activity log", "aria-label": "Filter the activity log" });
   const log = h("div", {});
   const draw = () => { const n = q.value.toLowerCase(); clear(log, table([{ head: "When", cell: (e) => when(e.at), sort: (e) => e.at }, { head: "Who", cell: (e) => e.actor }, { head: "Action", cell: (e) => h("code", {}, e.action) }, { head: "Detail", cell: (e) => e.detail }],
     events.filter((e) => !n || `${e.actor} ${e.action} ${e.detail}`.toLowerCase().includes(n)), { label: "Activity log", empty: "No activity matches.", limit: 200 })); };
   q.addEventListener("input", draw); draw();
-  let health = "checking";
-  try { await api("GET", "/healthz"); health = "ok"; } catch { health = "unreachable"; }
 
   const canManageHooks = app.can("webhooks.manage");
   const whName = h("input", { type: "text", maxlength: 80, placeholder: "SOC SIEM", "aria-label": "Webhook name" });

@@ -2,8 +2,7 @@ import { h, field, table, pill, when, toast, confirmTyped, banner, clear } from 
 import { api } from "../api.js";
 export const title = "Join / Leave";
 export async function view(app) {
-  const t = await app.data.tenant();
-  const devs = app.can("devices.read") ? await app.data.devices() : [];
+  const [t, devs] = await Promise.all([app.data.tenant(), app.can("devices.read") ? app.data.devices() : []]);
   const out = h("div", {});
   const result = h("div", {});
   if (app.can("joincode.create")) {
