@@ -17,7 +17,8 @@ async function editTab(app, preset = {}) {
   const canPublish = app.can("policy.publish");
   const t = await app.data.tenant();
   const devs = app.can("devices.read") ? await app.data.devices() : [];
-  const groupNames = [...groupsOf(devs).keys()].sort();
+  const synced = app.can("devices.read") ? await app.data.groups().catch(() => []) : [];
+  const groupNames = [...new Set([...groupsOf(devs).keys(), ...synced.map((g) => g.name)])].sort();
   const want = new URLSearchParams(location.hash.split("?")[1] || "");
   const presetGroup = preset.group || want.get("group") || "";
   let initial = preset.settings || {};
@@ -70,8 +71,10 @@ async function editTab(app, preset = {}) {
 
 async function groupsTab(app) {
   const devs = app.can("devices.read") ? await app.data.devices() : [];
+  const synced = app.can("devices.read") ? await app.data.groups().catch(() => []) : [];
   const pols = app.can("policy.read") ? await app.data.policies() : [];
   const gs = groupsOf(devs.filter((d) => d.status === "active"));
+  for (const g of synced) if (!gs.has(g.name)) gs.set(g.name, []);
   const rows = [...gs.entries()].map(([g, ds]) => ({ g, n: ds.length, pol: pols.find((p) => p.targets.includes(`group:${g}`)) })).sort((a, b) => a.g.localeCompare(b.g));
   return h("div", {}, h("p", { class: "muted" }, "Settings and permissions for the people on computers in a group. A group's policy applies to those computers instead of the all-computers policy."),
     table([{ head: "Group", cell: (r) => h("strong", {}, r.g), sort: (r) => r.g }, { head: "Computers", cell: (r) => r.n, num: true, sort: (r) => r.n },

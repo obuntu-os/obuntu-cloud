@@ -9,6 +9,7 @@ import { loadTenant, publishByo, publishService } from "./policy.ts";
 import { parseRingGate, policyRolloutReport, setPolicyRolloutState, validateRingGate } from "./rollout.ts";
 import { complianceReport, toCsv } from "./compliance.ts";
 import { createArchive, deleteArchive, getArchive, listArchives, signByoArchive } from "./archive.ts";
+import { createScimToken, listGroups, listScimTokens, revokeScimToken } from "./scim.ts";
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, type SnapshotJob } from "./webhooks.ts";
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 
@@ -428,8 +429,29 @@ export async function auditLog(ctx: Ctx, req: Request): Promise<Response> {
 
 export async function listAdmins(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "admins.read");
-  const { results } = await ctx.env.DB.prepare("SELECT id, email, role, sub IS NOT NULL AS bound FROM admins WHERE tenant_id=? ORDER BY email").bind(a.tenantId).all();
-  return json({ admins: results.map((r) => ({ id: r.id, email: r.email, role: r.role, signed_in: !!r.bound })), roles: matrix(), you: a.role });
+  const { results } = await ctx.env.DB.prepare("SELECT id, email, role, sub IS NOT NULL AS bound, scim_user_id FROM admins WHERE tenant_id=? ORDER BY email").bind(a.tenantId).all();
+  return json({ admins: results.map((r) => ({ id: r.id, email: r.email, role: r.role, signed_in: !!r.bound, scim_managed: !!r.scim_user_id })), roles: matrix(), you: a.role });
+}
+
+export async function listTenantGroups(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "devices.read");
+  return json(await listGroups(ctx, a.tenantId));
+}
+
+export async function createTenantScimToken(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  const b = await readJson(req, 4 * 1024);
+  return json(await createScimToken(ctx, a.tenantId, a.actor.issuer, a.label, b), 201);
+}
+
+export async function listTenantScimTokens(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  return json(await listScimTokens(ctx, a.tenantId));
+}
+
+export async function deleteTenantScimToken(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  return json(await revokeScimToken(ctx, a.tenantId, id, a.label));
 }
 
 export async function setAdminRole(ctx: Ctx, req: Request, id: string): Promise<Response> {
