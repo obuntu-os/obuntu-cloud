@@ -13,6 +13,7 @@ import { createScimToken, listGroups, listScimTokens, revokeScimToken } from "./
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, type SnapshotJob } from "./webhooks.ts";
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
 import { createInvite, getTenantPlan, listInvites, patchTenantPlan, revokeInvite } from "./accounts.ts";
+import { createCheckoutSession } from "./billing.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
 
@@ -534,4 +535,10 @@ export async function patchPlan(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "tenant.manage");
   const b = await readJson(req, 4 * 1024);
   return json(await patchTenantPlan(ctx, a.tenantId, a.label, b));
+}
+
+export async function createBillingCheckout(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b = await readJson(req, 4 * 1024);
+  return json(await createCheckoutSession(ctx, a.tenantId, a.label, b), 201);
 }
