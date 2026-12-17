@@ -64,7 +64,8 @@ async function start() {
       s.memberships.map((m) => h("option", { value: m.tenant_id, selected: m.tenant_id === app.tenant.tenant_id }, m.name || m.tenant_id))) : h("strong", {}, app.tenant.name);
     const th = h("select", { "aria-label": "Colour theme", onchange: (e) => applyTheme(e.target.value) }, THEMES.map((t) => h("option", { value: t, selected: t === theme() }, t === "auto" ? "Theme: system" : t === "light" ? "Theme: light" : "Theme: dark")));
     clear(top, h("button", { type: "button", class: "menu-btn", "aria-controls": "side", "aria-label": "Menu", onclick: () => side.classList.toggle("open") }, "Menu"),
-      orgs, h("span", { class: "who right" }, `${s.actor.email || s.actor.id} · ${app.tenant.role}`), th,
+      orgs, h("span", { class: "who right" }, `${s.actor.email || s.actor.id} · ${app.tenant.role}`),
+      h("button", { type: "button", "aria-label": "Refresh data", onclick: () => { app.data.invalidate(); draw(); } }, "Refresh"), th,
       h("button", { type: "button", onclick: async () => { try { await logout(); } catch { /* cookie is cleared by the server anyway */ } location.hash = ""; start(); } }, "Sign out"));
     return { cur, route };
   }

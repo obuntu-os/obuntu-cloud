@@ -11,8 +11,11 @@ const STATE_PILL = {
 };
 
 export async function view(app, arg) {
-  const devs = (await app.data.devices()).filter((d) => d.status === "active");
-  const actions = app.can("devices.read") ? await app.data.actions().catch(() => []) : [];
+  const [allDevs, actions] = await Promise.all([
+    app.data.devices(),
+    app.can("devices.read") ? app.data.actions().catch(() => []) : [],
+  ]);
+  const devs = allDevs.filter((d) => d.status === "active");
   const sel = h("select", { "aria-label": "Computer" }, devs.map((d) => h("option", { value: d.id, selected: d.id === arg }, d.hostname)));
   const doit = async (kind) => {
     const d = devs.find((x) => x.id === sel.value); if (!d) return;

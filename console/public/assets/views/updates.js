@@ -12,9 +12,12 @@ const STATUS_LABEL = {
 };
 
 export async function view(app) {
-  const t = await app.data.tenant();
-  const devs = (await app.data.devices()).filter((d) => d.status === "active");
-  const pols = app.can("policy.read") ? await app.data.policies().catch(() => []) : [];
+  const [t, allDevs, pols] = await Promise.all([
+    app.data.tenant(),
+    app.data.devices(),
+    app.can("policy.read") ? app.data.policies().catch(() => []) : [],
+  ]);
+  const devs = allDevs.filter((d) => d.status === "active");
   const latestRollout = pols.length ? await app.data.rollout(pols[0].serial).catch(() => null) : null;
   const rows = Object.entries(t.rings).map(([name, hours]) => ({ name, hours, n: devs.filter((d) => d.ring === name).length }));
   const ed = rows.map((r) => ({ name: h("input", { type: "text", value: r.name, "aria-label": "Ring name", pattern: "[a-z0-9][a-z0-9-]*" }), hours: h("input", { type: "number", min: 0, max: 720, value: r.hours, "aria-label": `Delay in hours for ${r.name}` }) }));
