@@ -10,7 +10,7 @@ export const CONTROLS: Record<string, string[]> = {
   secure_configuration: ["CE-05", "CE-06", "CE-07", "OS-01", "SY-01"],
   user_access_control: ["CE-08"],
   malware_protection: ["AV-01"],
-  security_update_management: ["CE-01", "CE-02", "CE-03", "QL-01"],
+  security_update_management: ["CE-01", "CE-02", "CE-03", "QL-01", "TRIVY-01"],
 };
 
 type Verdict = "pass" | "fail" | "unknown";
