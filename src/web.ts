@@ -366,7 +366,7 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
     if (!explicit && (p.startsWith("/console/") || p.startsWith("/v1/"))) sess = await sessionOf(ctx, req);
     if (sess) {
       if (UNSAFE.has(req.method)) csrfOk(ctx, req, sess);
-      if (/^\/v1\/devices\/[^/]+\/actions$/.test(p)) throw new HttpError(403, "confirmation_required", "use the console's confirmed action");
+      if (req.method === "POST" && /^\/v1\/devices\/[^/]+\/actions$/.test(p)) throw new HttpError(403, "confirmation_required", "use the console's confirmed action");
       await rateLimit(ctx, `s:${sess.idHash}`, UNSAFE.has(req.method) ? 120 : 900, 60);
       ctx.actor = sess.actor;
     } else if (!explicit && UNSAFE.has(req.method) && p.startsWith("/v1/") && req.headers.get("cf-access-jwt-assertion")) {

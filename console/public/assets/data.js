@@ -8,6 +8,7 @@ export function makeData() {
     tenant: () => memo("tenant", () => api("GET", "/v1/tenant")),
     devices: () => memo("devices", () => api("GET", "/v1/devices").then((r) => r.devices)),
     device: (id) => memo("device:" + id, () => api("GET", "/v1/devices/" + id)),
+    actions: () => memo("actions", () => api("GET", "/v1/actions").then((r) => r.actions)),
     compliance: () => memo("compliance", () => api("GET", "/v1/compliance")),
     archives: () => memo("archives", () => api("GET", "/v1/compliance/archives").then((r) => r.archives)),
     policies: () => memo("policies", () => api("GET", "/v1/policy").then((r) => r.policies)),

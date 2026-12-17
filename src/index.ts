@@ -17,6 +17,7 @@ const add = (m: string, path: string, h: Handler) =>
 add("POST", "/v1/enrol", device.enrol);
 add("GET", "/v1/device/policy", device.policyFor);
 add("POST", "/v1/device/checkin", device.checkin);
+add("POST", "/v1/device/rotate-key", device.rotateKey);
 add("POST", "/v1/device/leave", device.leave);
 
 add("POST", "/v1/tenants", admin.createTenant);
@@ -33,6 +34,9 @@ add("GET", "/v1/devices/:id", admin.getDevice);
 add("PATCH", "/v1/devices/:id", admin.patchDevice);
 add("DELETE", "/v1/devices/:id", admin.revokeDevice);
 add("POST", "/v1/devices/:id/actions", admin.requestAction);
+add("GET", "/v1/devices/:id/actions", (c, r, id) => admin.listActions(c, r, id));
+add("DELETE", "/v1/devices/:id/actions/:aid", admin.cancelAction);
+add("GET", "/v1/actions", (c, r) => admin.listActions(c, r));
 add("POST", "/v1/policy", admin.publishPolicy);
 add("GET", "/v1/policy", admin.listPolicies);
 add("GET", "/v1/policy/:serial", (c, r, s) => admin.getPolicy(c, r, Number(s)));

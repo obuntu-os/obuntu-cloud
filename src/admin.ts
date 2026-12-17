@@ -157,20 +157,25 @@ export async function createJoinCode(ctx: Ctx, req: Request): Promise<Response> 
   const ring = b.ring === undefined ? "standard" : str(b.ring, "ring", RING_RE, 32);
   if (!(ring in parseJsonCol<Record<string, number>>(t.rings, {}))) throw new HttpError(400, "bad_field", "unknown ring");
   const groups = groupsOf(b.groups);
+  const requireTpm = b.require_tpm === true ? 1 : 0;
   const code = newJoinCode();
   const expires = ctx.now + ttl * 60_000;
-  await ctx.env.DB.prepare("INSERT INTO join_codes (code_hash, tenant_id, created_by, created_at, expires_at, ring, groups) VALUES (?,?,?,?,?,?,?)")
-    .bind(await sha256hex(normaliseCode(code)), a.tenantId, a.label.slice(0, 120), ctx.now, expires, ring, JSON.stringify(groups)).run();
-  await audit(ctx, a.tenantId, a.label, "joincode.create", `ring ${ring}, ${ttl} min`);
-  return json({ code, expires_at: iso(expires), note: "shown once; valid for one device" }, 201);
+  await ctx.env.DB.prepare("INSERT INTO join_codes (code_hash, tenant_id, created_by, created_at, expires_at, ring, groups, require_tpm) VALUES (?,?,?,?,?,?,?,?)")
+    .bind(await sha256hex(normaliseCode(code)), a.tenantId, a.label.slice(0, 120), ctx.now, expires, ring, JSON.stringify(groups), requireTpm).run();
+  await audit(ctx, a.tenantId, a.label, "joincode.create", `ring ${ring}, ${ttl} min${requireTpm ? ", tpm2" : ""}`);
+  return json({ code, expires_at: iso(expires), require_tpm: !!requireTpm, note: "shown once; valid for one device" }, 201);
 }
 
 function deviceView(r: Record<string, unknown>) {
   const ck = parseJsonCol<Record<string, unknown>>(r.last_checkin, {});
-  return { id: r.id, hostname: r.hostname, ring: r.ring, groups: parseJsonCol(r.groups, []), status: r.status,
+  return {
+    id: r.id, hostname: r.hostname, ring: r.ring, groups: parseJsonCol(r.groups, []), status: r.status,
+    key_type: r.key_type ?? "software", tpm_attested: !!r.tpm_attestation,
+    identity_mode: r.identity_mode ?? "local", directory_realm: r.directory_realm ?? null,
     enrolled_at: iso(Number(r.enrolled_at)), last_seen: r.last_seen ? iso(Number(r.last_seen)) : null,
     os_version: ck.os_version ?? null, ce_status: ck.ce_status ?? "unknown", policy_serial: ck.policy_serial ?? null,
-    updates_pending: ck.updates_pending ?? null, security_updates_pending: ck.security_updates_pending ?? null };
+    updates_pending: ck.updates_pending ?? null, security_updates_pending: ck.security_updates_pending ?? null,
+  };
 }
 
 export async function listDevices(ctx: Ctx, req: Request): Promise<Response> {
@@ -224,10 +229,48 @@ export async function requestAction(ctx: Ctx, req: Request, id: string): Promise
   const d = await db.prepare("SELECT id FROM devices WHERE id=? AND tenant_id=? AND status='active'").bind(id, a.tenantId).first();
   if (!d) throw new HttpError(404, "no_device");
   const aid = randomId();
-  await db.prepare("INSERT INTO device_actions (id, tenant_id, device_id, kind, requested_by, requested_at) VALUES (?,?,?,?,?,?)")
-    .bind(aid, a.tenantId, id, b.kind, a.label.slice(0, 120), ctx.now).run();
+  await db.prepare("INSERT INTO device_actions (id, tenant_id, device_id, kind, state, requested_by, requested_at, updated_at) VALUES (?,?,?,?,'queued',?,?,?)")
+    .bind(aid, a.tenantId, id, b.kind, a.label.slice(0, 120), ctx.now, ctx.now).run();
   await audit(ctx, a.tenantId, a.label, `device.${b.kind}`, id, db);
-  return json({ action_id: aid, note: "delivered at the device's next check-in" }, 201);
+  return json({ action_id: aid, state: "queued", note: "delivered at the device's next check-in" }, 201);
+}
+
+export async function listActions(ctx: Ctx, req: Request, deviceId?: string): Promise<Response> {
+  const a = await member(ctx, req, "devices.read");
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const sql = deviceId
+    ? "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? AND a.device_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT 100"
+    : "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT 200";
+  const stmt = deviceId ? db.prepare(sql).bind(a.tenantId, deviceId) : db.prepare(sql).bind(a.tenantId);
+  const { results } = await stmt.all<Record<string, unknown>>();
+  return json({
+    actions: results.map((r) => ({
+      id: r.id,
+      device_id: r.device_id,
+      hostname: r.hostname,
+      kind: r.kind,
+      state: r.state ?? (r.acked_at ? (r.kind === "lock" ? "completed" : "delivered") : "queued"),
+      requested_by: r.requested_by,
+      requested_at: iso(Number(r.requested_at)),
+      acked_at: r.acked_at ? iso(Number(r.acked_at)) : null,
+      updated_at: r.updated_at ? iso(Number(r.updated_at)) : null,
+    })),
+  });
+}
+
+export async function cancelAction(ctx: Ctx, req: Request, deviceId: string, actionId: string): Promise<Response> {
+  const a = await member(ctx, req, "device.lock");
+  const { db } = await tenantDbById(ctx, a.tenantId);
+  const row = await db.prepare("SELECT kind, state FROM device_actions WHERE id=? AND device_id=? AND tenant_id=?")
+    .bind(actionId, deviceId, a.tenantId).first<{ kind: string; state: string }>();
+  if (!row) throw new HttpError(404, "no_action");
+  if (row.kind === "wipe_request") require_(a.role, "device.wipe_request");
+  if (row.state !== "queued" && row.state !== "delivered")
+    throw new HttpError(409, "action_already_final", `cannot cancel an action in state ${row.state}`);
+  await db.prepare("UPDATE device_actions SET state='cancelled', updated_at=? WHERE id=? AND device_id=? AND tenant_id=?")
+    .bind(ctx.now, actionId, deviceId, a.tenantId).run();
+  await audit(ctx, a.tenantId, a.label, `device.${row.kind}.cancel`, `${deviceId} (${actionId})`, db);
+  return json({ ok: true, state: "cancelled" });
 }
 
 export async function publishPolicy(ctx: Ctx, req: Request): Promise<Response> {
