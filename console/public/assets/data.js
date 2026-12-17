@@ -18,6 +18,8 @@ export function makeData() {
     bundle: (serial) => memo("bundle:" + serial, () => api("GET", "/v1/policy/" + serial).then((r) => ({ ...r, doc: JSON.parse(r.bundle) }))),
     audit: () => memo("audit", () => api("GET", "/v1/audit").then((r) => r.events)),
     webhooks: () => memo("webhooks", () => api("GET", "/v1/webhooks").then((r) => r.webhooks)),
+    invites: () => memo("invites", () => api("GET", "/v1/invites")),
+    plan: () => memo("plan", () => api("GET", "/v1/tenant/plan")),
     admins: () => memo("admins", () => api("GET", "/v1/admins").then((r) => r.admins ?? r, () => api("GET", "/v1/tenant").then((t) => t.admins))),
     schema: () => memo("schema", () => api("GET", "/console/api/policy/schema").then((r) => r.sections)),
   };

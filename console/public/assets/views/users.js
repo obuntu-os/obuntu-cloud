@@ -9,11 +9,13 @@ const roleName = (r) => (ROLES.find((x) => x[0] === norm(r)) || [r, r])[1];
 
 export async function view(app) {
   const manage = app.can("admins.manage");
-  const [devs, syncedGroups, admins, tokens] = await Promise.all([
+  const [devs, syncedGroups, admins, tokens, invites, plan] = await Promise.all([
     app.can("devices.read") ? app.data.devices() : [],
     app.can("devices.read") ? app.data.groups().catch(() => null) : null,
     app.can("admins.read") ? app.data.admins().catch(() => []) : [],
     manage ? app.data.scimTokens().catch(() => []) : [],
+    manage ? app.data.invites().catch(() => []) : [],
+    app.can("tenant.read") ? app.data.plan().catch(() => null) : null,
   ]);
   const groupRows = syncedGroups ?? [...groupsOf(devs.filter((d) => d.status === "active")).entries()].map(([name, ds]) => ({
     name, display_name: name, source: "devices", mapped_role: null, devices: ds.map((d) => d.hostname),
@@ -82,7 +84,44 @@ export async function view(app) {
       { head: "", cls: "act", cell: () => app.can("policy.read") ? h("a", { class: "btn sm ghost", href: "#/policy/groups" }, "Permissions", icon("chevron")) : null }],
     groupRows, { label: "Groups", empty: "No groups yet. Add computers to a group from Devices & inventory or sync groups over SCIM 2.0." }));
 
-  return h("div", { class: "stack-y" }, strip, adminsCard, groupsCard, scimCard);
+  // Team invitations (one-time onboarding links for built-in accounts)
+  const invEmail = h("input", { type: "email", placeholder: "teammate@company.com", "aria-label": "Invite e-mail" });
+  const invRole = h("select", { "aria-label": "Invite role" }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === "admin" }, t)));
+  const invOut = h("div", {});
+  const invitesCard = manage ? card("Team invite links", { icon: "plus", count: invites.filter((i) => !i.accepted_at && !i.expired).length,
+    sub: "Generate a one-time onboarding link so teammates can create an account and join this organisation without an external IdP." },
+    h("div", { class: "form-row" }, field("Teammate e-mail", invEmail), field("Role", invRole),
+      h("div", { class: "f end" }, btn("Create invite link", async () => {
+        try {
+          const r = await api("POST", "/v1/invites", { email: invEmail.value.trim(), role: invRole.value });
+          app.data.invalidate();
+          const link = `${app.session.server.origin}/#/invite/${r.token}`;
+          clear(invOut, banner("Share this one-time link with the invitee; it is shown once.", "warn"),
+            h("div", { class: "secret" }, h("code", {}, link), copyBtn(link)));
+          toast("Invite link created");
+        } catch (e) { toast(e.message, true); }
+      }, { cls: "primary", icon: "link" }))),
+    invOut,
+    h("div", { class: "card-sub" }, table([
+      { head: "E-mail", cell: (i) => i.email },
+      { head: "Role", cell: (i) => h("span", { class: "role-b r-" + norm(i.role) }, roleName(i.role)) },
+      { head: "State", cell: (i) => i.accepted_at ? stat("Accepted", "ok") : i.expired ? stat("Expired", "bad") : stat("Pending", "warn") },
+      { head: "Expires", cell: (i) => h("span", { class: "mono" }, new Date(i.expires_at).toLocaleDateString()) },
+      { head: "", cls: "act", cell: (i) => !i.accepted_at ? btn("Revoke", async () => {
+        try { await api("DELETE", `/v1/invites/${i.id}`); app.data.invalidate(); toast("Invite revoked"); app.refresh(); } catch (e) { toast(e.message, true); }
+      }, { cls: "danger sm" }) : null }], invites, { label: "Team invites", empty: "No invite links created yet." }))) : null;
+
+  // SaaS Plan & seats (hidden completely in self-hosted mode)
+  const planSel = plan?.saas_mode ? h("select", { "aria-label": "Plan" },
+    (plan.available_plans || []).map((p) => h("option", { value: p.id, selected: p.id === plan.plan }, `${p.label} (${p.seat_limit == null ? "unlimited" : p.seat_limit + " devices"})`))) : null;
+  const planCard = plan?.saas_mode ? card("Plan & device seats", { icon: "org",
+    sub: `${plan.active_devices} active device${plan.active_devices === 1 ? "" : "s"} of ${plan.seat_limit == null ? "unlimited" : plan.seat_limit} on the ${plan.label} plan.` },
+    app.can("tenant.manage") ? h("div", { class: "form-row" }, field("Subscription tier", planSel),
+      h("div", { class: "f end" }, btn("Update plan", async () => {
+        try { await api("PATCH", "/v1/tenant/plan", { plan: planSel.value }); app.data.invalidate(); toast("Plan updated"); app.refresh(); } catch (e) { toast(e.message, true); }
+      }, { cls: "primary" }))) : null) : null;
+
+  return h("div", { class: "stack-y" }, strip, planCard, adminsCard, invitesCard, groupsCard, scimCard);
 }
 function roleSel(app, a) {
   const s = h("select", { class: "sm", "aria-label": `Role of ${a.email || a.id}` }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === norm(a.role) }, t)));

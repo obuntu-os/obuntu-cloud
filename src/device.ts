@@ -6,6 +6,7 @@ import { tenantDb } from "./tenancy.ts";
 import { HttpError, type Ctx, type D1Like } from "./types.ts";
 import { audit, HOST_RE, json, parseJsonCol, readJson, str } from "./util.ts";
 import { loadTenant, selectPolicy, type DeviceRow } from "./policy.ts";
+import { enforceSeatLimit } from "./accounts.ts";
 
 export const INTERVAL_SECONDS = 3600;
 const SKEW_MS = 5 * 60_000;
@@ -64,6 +65,7 @@ export async function enrol(ctx: Ctx, req: Request): Promise<Response> {
   if (!claimed) throw new HttpError(403, "invalid_code");        // wrong, used and expired look the same
   const t = await loadTenant(ctx, claimed.tenant_id);
   const db = await tenantDb(ctx, t);
+  await enforceSeatLimit(ctx, t.id, db);
   await db.prepare(
     "INSERT INTO devices (id, tenant_id, hostname, pubkey, key_type, tpm_attestation, identity_mode, directory_realm, ring, groups, enrolled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
   ).bind(deviceId, t.id, hostname, pubB64, keyType, tpmAttestation, identityMode, directoryRealm, claimed.ring, claimed.groups, ctx.now).run();
