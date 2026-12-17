@@ -3,8 +3,10 @@
 // Binds to loopback by default; put HTTPS in front (TLS_CERT/TLS_KEY here, a reverse proxy, or obuntu-tunnel).
 import { createServer as createHttp, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttps } from "node:https";
+import { createHash } from "node:crypto";
 import { readFileSync, statSync, existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import { openDb } from "./d1.ts";
 import { makeDirAuth } from "./dirauth.ts";
 import { handleWeb, type WebCtx, type WebEnv } from "../src/web.ts";
@@ -65,14 +67,64 @@ export function cfgFromEnv(e: NodeJS.ProcessEnv): ServerCfg {
   };
 }
 
-function staticFile(root: string, urlPath: string): Response {
-  let rel = decodeURIComponent(urlPath === "/" ? "/index.html" : urlPath);
+const COMPRESSIBLE = new Set([".html", ".js", ".css", ".svg", ".json", ".webmanifest", ".txt"]);
+interface CachedAsset {
+  mtimeMs: number;
+  size: number;
+  etag: string;
+  mime: string;
+  cacheControl: string;
+  raw: Buffer;
+  br: Buffer | null;
+  gz: Buffer | null;
+}
+const assetCache = new Map<string, CachedAsset>();
+
+function staticFile(root: string, rq: Request): Response {
+  let rel: string;
+  try { rel = decodeURIComponent(new URL(rq.url).pathname === "/" ? "/index.html" : new URL(rq.url).pathname); }
+  catch { return new Response("bad request", { status: 400 }); }
   if (rel.includes("\0")) return new Response("bad request", { status: 400 });
   const full = normalize(join(root, rel));
   if (full !== root && !full.startsWith(root + sep)) return new Response("not found", { status: 404 });
   try {
-    if (!statSync(full).isFile()) throw new Error();
-    return new Response(readFileSync(full), { headers: { "content-type": MIME[extname(full)] ?? "application/octet-stream", "cache-control": "no-cache" } });
+    const st = statSync(full);
+    if (!st.isFile()) throw new Error();
+    let entry = assetCache.get(full);
+    if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+      const ext = extname(full);
+      const raw = readFileSync(full);
+      const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 24)}"`;
+      const canCompress = COMPRESSIBLE.has(ext) && raw.length >= 256;
+      const br = canCompress ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } }) : null;
+      const gz = canCompress ? gzipSync(raw, { level: 6 }) : null;
+      entry = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        etag,
+        mime: MIME[ext] ?? "application/octet-stream",
+        cacheControl: ext === ".woff2" ? "public, max-age=31536000, immutable" : "no-cache",
+        raw,
+        br: br && br.length < raw.length ? br : null,
+        gz: gz && gz.length < raw.length ? gz : null,
+      };
+      if (assetCache.size >= 128) { const oldest = assetCache.keys().next().value; if (oldest !== undefined) assetCache.delete(oldest); }
+      assetCache.set(full, entry);
+    }
+    const headers: Record<string, string> = {
+      "content-type": entry.mime,
+      "cache-control": entry.cacheControl,
+      etag: entry.etag,
+      vary: "accept-encoding",
+    };
+    if (rq.headers.get("if-none-match") === entry.etag) {
+      return new Response(null, { status: 304, headers });
+    }
+    const ae = rq.headers.get("accept-encoding") ?? "";
+    let body: Buffer = entry.raw;
+    if (entry.br && /\bbr\b/.test(ae)) { body = entry.br; headers["content-encoding"] = "br"; }
+    else if (entry.gz && /\bgzip\b/.test(ae)) { body = entry.gz; headers["content-encoding"] = "gzip"; }
+    return new Response(new Uint8Array(body), { headers });
   } catch { return new Response("not found", { status: 404 }); }
 }
 
@@ -108,7 +160,7 @@ export function makeServer(cfg: ServerCfg) {
       headers.delete("cf-connecting-ip"); headers.delete("cf-access-jwt-assertion"); headers.set("cf-connecting-ip", peer);
       const url = new URL(req.url ?? "/", base);
       const r = await handleWeb(new Request(url, { method: req.method, headers, body: ["GET", "HEAD"].includes(req.method ?? "GET") || !chunks.length ? undefined : Buffer.concat(chunks) }),
-        env, { assets: async (rq) => staticFile(root, new URL(rq.url).pathname), dirAuth: cfg.dirAuth, ...(cfg.http ? { http: cfg.http } : {}) });
+        env, { assets: async (rq) => staticFile(root, rq), dirAuth: cfg.dirAuth, ...(cfg.http ? { http: cfg.http } : {}) });
       const out = Object.fromEntries([...r.headers].filter(([k]) => k !== "set-cookie"));
       const cookies = r.headers.getSetCookie();
       res.writeHead(r.status, { ...out, ...(cookies.length ? { "set-cookie": cookies } : {}) });
@@ -129,7 +181,15 @@ export function makeServer(cfg: ServerCfg) {
     pruneStaleState(ctx).catch(() => {});
   }, 6 * 3_600_000);
   timer.unref();
-  return { server, env, db, close: () => { clearInterval(timer); server.close(); db.raw.close(); } };
+  return {
+    server, env, db,
+    close: () => {
+      clearInterval(timer);
+      server.close();
+      db.raw.close();
+      if (tenantDbs) for (const tdb of Object.values(tenantDbs)) tdb.raw.close();
+    },
+  };
 }
 
 if (import.meta.main) {

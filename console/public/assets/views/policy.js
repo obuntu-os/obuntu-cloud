@@ -13,20 +13,23 @@ export async function view(app, arg) {
 }
 
 async function editTab(app, preset = {}) {
-  const sections = await app.data.schema();
   const canPublish = app.can("policy.publish");
-  const t = await app.data.tenant();
-  const devs = app.can("devices.read") ? await app.data.devices() : [];
-  const synced = app.can("devices.read") ? await app.data.groups().catch(() => []) : [];
+  const [sections, _t, devs, synced, polList] = await Promise.all([
+    app.data.schema(),
+    app.data.tenant(),
+    app.can("devices.read") ? app.data.devices() : [],
+    app.can("devices.read") ? app.data.groups().catch(() => []) : [],
+    !preset.settings && app.can("policy.read") ? app.data.policies() : [],
+  ]);
+  void _t;
   const groupNames = [...new Set([...groupsOf(devs).keys(), ...synced.map((g) => g.name)])].sort();
   const want = new URLSearchParams(location.hash.split("?")[1] || "");
   const presetGroup = preset.group || want.get("group") || "";
   let initial = preset.settings || {};
   if (!preset.settings && app.can("policy.read")) {
-    const list = await app.data.policies();
     const key = (x) => JSON.stringify([...x].sort());
     const aud = presetGroup ? [`group:${presetGroup}`] : [];
-    const last = list.find((p) => key(p.targets) === key(aud));
+    const last = polList.find((p) => key(p.targets) === key(aud));
     if (last) initial = settingsOf((await app.data.bundle(last.serial)).doc);
   }
   const ed = buildEditor(sections, initial);
@@ -70,9 +73,11 @@ async function editTab(app, preset = {}) {
 }
 
 async function groupsTab(app) {
-  const devs = app.can("devices.read") ? await app.data.devices() : [];
-  const synced = app.can("devices.read") ? await app.data.groups().catch(() => []) : [];
-  const pols = app.can("policy.read") ? await app.data.policies() : [];
+  const [devs, synced, pols] = await Promise.all([
+    app.can("devices.read") ? app.data.devices() : [],
+    app.can("devices.read") ? app.data.groups().catch(() => []) : [],
+    app.can("policy.read") ? app.data.policies() : [],
+  ]);
   const gs = groupsOf(devs.filter((d) => d.status === "active"));
   for (const g of synced) if (!gs.has(g.name)) gs.set(g.name, []);
   const rows = [...gs.entries()].map(([g, ds]) => ({ g, n: ds.length, pol: pols.find((p) => p.targets.includes(`group:${g}`)) })).sort((a, b) => a.g.localeCompare(b.g));

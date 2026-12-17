@@ -1,4 +1,4 @@
-import { h, field, table, pill, when, toast, confirmTyped, banner, clear, bar, plural } from "../dom.js";
+import { h, field, table, pill, when, toast, confirmTyped, banner, clear, bar, plural, download } from "../dom.js";
 import { api } from "../api.js";
 export const title = "Devices & inventory";
 const ceKind = (s) => (s === "PASS" ? "ok" : s === "FAIL" ? "bad" : s === "WARN" ? "warn" : "");
@@ -13,10 +13,12 @@ export async function view(app, arg) {
   const ce = h("select", { "aria-label": "Security checks" }, [["", "Any result"], ["PASS", "Passing"], ["WARN", "Warnings"], ["FAIL", "Failing"], ["unknown", "No report"]].map(([v, t]) => h("option", { value: v }, t)));
   const picked = new Set();
   const list = h("div", {}), bulk = h("div", { class: "row" });
+  let shownRows = devs;
   const draw = () => {
     const needle = q.value.trim().toLowerCase();
     const rows = devs.filter((d) => (!st.value || d.status === st.value) && (!ring.value || d.ring === ring.value) && (!grp.value || d.groups.includes(grp.value)) && (!ce.value || d.ce_status === ce.value)
-      && (!needle || [d.hostname, d.os_version, d.ring, ...d.groups].join(" ").toLowerCase().includes(needle)));
+      && (!needle || [d.hostname, d.os_version, d.ring, d.key_type, d.directory_realm, ...d.groups].join(" ").toLowerCase().includes(needle)));
+    shownRows = rows;
     clear(list, h("p", { class: "hint", role: "status" }, `${plural(rows.length, "computer")} shown`),
       table([
         ...(app.can("device.update") ? [{ head: "Pick", cell: (d) => h("input", { type: "checkbox", "aria-label": `Select ${d.hostname}`, checked: picked.has(d.id), onchange: (e) => { e.target.checked ? picked.add(d.id) : picked.delete(d.id); drawBulk(); } }) }] : []),
@@ -31,15 +33,24 @@ export async function view(app, arg) {
         { head: "Last seen", cell: (d) => when(d.last_seen), sort: (d) => d.last_seen || "" },
         { head: "Status", cell: (d) => pill(d.status === "active" ? "Joined" : "Removed", d.status === "active" ? "ok" : "") }], rows, { label: "Computers", empty: "No computers match." }));
   };
+  const exportCsv = () => {
+    const cell = (v) => { let s = v == null ? "" : String(v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const head = ["hostname", "status", "os_version", "ring", "key_type", "identity_mode", "directory_realm", "groups", "ce_status", "updates_pending", "security_updates_pending", "last_seen"];
+    const lines = [head, ...shownRows.map((d) => [d.hostname, d.status, d.os_version, d.ring, d.key_type, d.identity_mode, d.directory_realm, d.groups.join(" "), d.ce_status, d.updates_pending, d.security_updates_pending, d.last_seen])];
+    download("obuntu-devices.csv", "text/csv", lines.map((r) => r.map(cell).join(",")).join("\n") + "\n");
+  };
   const drawBulk = () => {
-    if (!app.can("device.update")) return clear(bulk);
+    if (!app.can("device.update")) return clear(bulk, h("button", { type: "button", onclick: exportCsv }, "Export CSV"));
     const ringTo = h("select", { "aria-label": "Move to ring" }, Object.keys(app.tenant.rings || {}).map((r) => h("option", { value: r }, r)));
     const grpTo = h("input", { type: "text", placeholder: "group name", "aria-label": "Group to add" });
-    const each = async (fn, done) => { try { for (const id of picked) await fn(id); app.data.invalidate(); toast(done); app.refresh(); } catch (e) { toast(e.message, true); } };
+    const each = async (fn, done) => { try { await Promise.all([...picked].map((id) => fn(id))); app.data.invalidate(); toast(done); app.refresh(); } catch (e) { toast(e.message, true); } };
     clear(bulk, h("span", { class: "muted" }, `${picked.size} selected`),
+      h("button", { type: "button", onclick: () => { for (const d of shownRows) picked.add(d.id); draw(); drawBulk(); } }, "Select shown"),
+      picked.size ? h("button", { type: "button", onclick: () => { picked.clear(); draw(); drawBulk(); } }, "Clear") : null,
       h("button", { type: "button", disabled: !picked.size, onclick: () => each((id) => api("PATCH", `/v1/devices/${id}`, { ring: ringTo.value }), "Ring changed") }, "Move to ring"), ringTo,
       grpTo, h("button", { type: "button", disabled: !picked.size, onclick: () => each(async (id) => {
-        const d = devs.find((x) => x.id === id); await api("PATCH", `/v1/devices/${id}`, { groups: [...new Set([...d.groups, grpTo.value.trim()])] }); }, "Group added") }, "Add to group"));
+        const d = devs.find((x) => x.id === id); await api("PATCH", `/v1/devices/${id}`, { groups: [...new Set([...d.groups, grpTo.value.trim()])] }); }, "Group added") }, "Add to group"),
+      h("button", { type: "button", onclick: exportCsv }, "Export CSV"));
   };
   for (const c of [q, st, ring, grp, ce]) c.addEventListener(c === q ? "input" : "change", draw);
   draw(); drawBulk();
