@@ -76,10 +76,13 @@ export interface Env {
   ALLOW_SIGNUP?: string;
   SAAS_MODE?: string;
   PUBLIC_URL?: string;
+  PLATFORM_ADMIN_EMAILS?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PRICE_USAGE?: string;
   STRIPE_PRICE_TEAM?: string;
   STRIPE_PRICE_ENTERPRISE?: string;
+  STRIPE_METER_EVENT_NAME?: string;
 }
 
 export type Role = "owner" | "admin" | "helpdesk" | "auditor";

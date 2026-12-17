@@ -11,18 +11,51 @@ const EMAIL_RE = /^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$/;
 const PBKDF2_ITERS = 100_000;
 const DAY = 86_400_000;
 
+export const FREE_DEVICE_ALLOWANCE = 5;
+
 export interface PlanSpec {
-  id: "free" | "team" | "enterprise" | "selfhost";
+  id: "free" | "usage" | "team" | "enterprise" | "selfhost";
   label: string;
   seat_limit: number | null;
 }
 
 export const PLANS: Record<PlanSpec["id"], PlanSpec> = {
-  free: { id: "free", label: "Free", seat_limit: 10 },
-  team: { id: "team", label: "Team", seat_limit: 250 },
-  enterprise: { id: "enterprise", label: "Enterprise", seat_limit: null },
+  free: { id: "free", label: "Free (up to 5 devices)", seat_limit: FREE_DEVICE_ALLOWANCE },
+  usage: { id: "usage", label: "Usage-based (5 free, then metered)", seat_limit: null },
+  team: { id: "team", label: "Team (up to 250 devices)", seat_limit: 250 },
+  enterprise: { id: "enterprise", label: "Enterprise (unlimited)", seat_limit: null },
   selfhost: { id: "selfhost", label: "Self-hosted", seat_limit: null },
 };
+
+export const currentMonth = (nowMs: number) => new Date(nowMs).toISOString().slice(0, 7);
+
+export async function recordUsage(ctx: Ctx, tenantId: string, delta: { checkins?: number; webhook_deliveries?: number; archive_bytes?: number }): Promise<void> {
+  const month = currentMonth(ctx.now);
+  await ctx.env.DB.prepare(
+    `INSERT INTO tenant_usage (tenant_id, month, checkins, webhook_deliveries, archive_bytes, updated_at)
+     VALUES (?,?,?,?,?,?)
+     ON CONFLICT(tenant_id, month) DO UPDATE SET
+       checkins = checkins + excluded.checkins,
+       webhook_deliveries = webhook_deliveries + excluded.webhook_deliveries,
+       archive_bytes = archive_bytes + excluded.archive_bytes,
+       updated_at = excluded.updated_at`,
+  ).bind(tenantId, month, delta.checkins ?? 0, delta.webhook_deliveries ?? 0, delta.archive_bytes ?? 0, ctx.now).run();
+}
+
+export async function getTenantUsage(ctx: Ctx, tenantId: string, activeDevices: number) {
+  const month = currentMonth(ctx.now);
+  const row = await ctx.env.DB.prepare("SELECT checkins, webhook_deliveries, archive_bytes FROM tenant_usage WHERE tenant_id=? AND month=?")
+    .bind(tenantId, month).first<{ checkins: number; webhook_deliveries: number; archive_bytes: number }>();
+  return {
+    month,
+    active_devices: activeDevices,
+    free_devices: FREE_DEVICE_ALLOWANCE,
+    billable_devices: Math.max(0, activeDevices - FREE_DEVICE_ALLOWANCE),
+    checkins: row?.checkins ?? 0,
+    webhook_deliveries: row?.webhook_deliveries ?? 0,
+    archive_bytes: row?.archive_bytes ?? 0,
+  };
+}
 
 export const isSaasMode = (env: Env) => env.SAAS_MODE === "1";
 
@@ -190,13 +223,18 @@ export async function getTenantPlan(ctx: Ctx, tenantId: string) {
   const row = await db.prepare("SELECT COUNT(*) AS n FROM devices WHERE tenant_id=? AND status='active'").bind(tenantId).first<{ n: number }>();
   const saas = isSaasMode(ctx.env);
   const planId = (saas ? (t.plan in PLANS ? t.plan : "free") : "selfhost") as PlanSpec["id"];
+  const activeDevices = row?.n ?? 0;
+  const usage = await getTenantUsage(ctx, tenantId, activeDevices);
   return {
     saas_mode: saas,
     stripe_enabled: saas && Boolean(ctx.env.STRIPE_SECRET_KEY && ctx.env.STRIPE_WEBHOOK_SECRET),
     plan: planId,
     label: PLANS[planId].label,
     seat_limit: saas ? t.seat_limit : null,
-    active_devices: row?.n ?? 0,
+    active_devices: activeDevices,
+    free_devices: FREE_DEVICE_ALLOWANCE,
+    billable_devices: usage.billable_devices,
+    usage,
     billing_email: t.billing_email ?? null,
     location_hint: locationHintFor((t.jurisdiction as "global") ?? "global") ?? null,
     available_plans: Object.values(PLANS).filter((p) => p.id !== "selfhost"),
@@ -206,7 +244,7 @@ export async function getTenantPlan(ctx: Ctx, tenantId: string) {
 export async function patchTenantPlan(ctx: Ctx, tenantId: string, actorLabel: string, body: Record<string, unknown>) {
   if (!isSaasMode(ctx.env)) throw new HttpError(400, "selfhost_mode", "Plans are only used in SaaS mode.");
   const plan = String(body.plan ?? "") as PlanSpec["id"];
-  if (!(plan in PLANS) || plan === "selfhost") throw new HttpError(400, "bad_field", "plan must be free, team, or enterprise");
+  if (!(plan in PLANS) || plan === "selfhost") throw new HttpError(400, "bad_field", "plan must be free, usage, team, or enterprise");
   const billingEmail = body.billing_email === undefined ? undefined : (body.billing_email === "" ? null : str(body.billing_email, "billing_email", EMAIL_RE, 254).toLowerCase());
   const seatLimit = PLANS[plan].seat_limit;
   if (billingEmail !== undefined) {
