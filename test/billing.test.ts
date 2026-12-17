@@ -65,5 +65,23 @@ test("Stripe checkout creation and webhook plan lifecycle (upgrade -> downgrade 
   }))).status, 200);
   const downgraded = await w.db.prepare("SELECT plan, seat_limit FROM tenants WHERE id=?").bind(t.id).first<{ plan: string; seat_limit: number }>();
   assert.equal(downgraded?.plan, "free");
-  assert.equal(downgraded?.seat_limit, 10);
+  assert.equal(downgraded?.seat_limit, 5);
+});
+
+test("Platform super-admin API: gated by PLATFORM_ADMIN_EMAILS, lists tenants with usage, and overrides plan", async () => {
+  const w = await makeWorld({ SAAS_MODE: "1", PLATFORM_ADMIN_EMAILS: "root@obuntu.dev" });
+  const t = await newTenant(w, "Client Co", "owner1");
+  // Non-platform admin refused
+  assert.equal((await w.api("GET", "/v1/platform/tenants", t.tok)).status, 403);
+  // Platform admin allowed
+  const rootTok = await w.idp.token({ sub: "root1", email: "root@obuntu.dev", email_verified: true });
+  const list = await w.api("GET", "/v1/platform/tenants", rootTok);
+  assert.equal(list.status, 200);
+  assert.equal(list.data.free_devices, 5);
+  assert.equal(list.data.tenants.length, 1);
+  assert.equal(list.data.tenants[0].name, "Client Co");
+  const patch = await w.api("PATCH", `/v1/platform/tenants/${t.id}`, rootTok, { plan: "usage", suspended: false });
+  assert.equal(patch.status, 200);
+  assert.equal(patch.data.plan, "usage");
+  assert.equal(patch.data.seat_limit, null);
 });

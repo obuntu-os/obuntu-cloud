@@ -6,7 +6,7 @@ import { tenantDb } from "./tenancy.ts";
 import { HttpError, type Ctx, type D1Like } from "./types.ts";
 import { audit, HOST_RE, json, parseJsonCol, readJson, str } from "./util.ts";
 import { loadTenant, selectPolicy, type DeviceRow } from "./policy.ts";
-import { enforceSeatLimit } from "./accounts.ts";
+import { enforceSeatLimit, recordUsage } from "./accounts.ts";
 
 export const INTERVAL_SECONDS = 3600;
 const SKEW_MS = 5 * 60_000;
@@ -157,6 +157,7 @@ export async function checkin(ctx: Ctx, req: Request): Promise<Response> {
   } else {
     await d.db.prepare("UPDATE devices SET last_seen=?, last_checkin=? WHERE id=?").bind(ctx.now, JSON.stringify(clean), d.id).run();
   }
+  await recordUsage(ctx, d.tenant_id, { checkins: 1 });
 
   const acks = Array.isArray(b.ack) ? b.ack.filter((x) => typeof x === "string" && /^[0-9a-f]{32}$/.test(x)).slice(0, 20) : [];
   for (const a of acks) {

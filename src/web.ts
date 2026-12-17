@@ -16,6 +16,7 @@ import { checkSection, PERM, POLICY_SCHEMA } from "./policy-schema.ts";
 import { loadTenant, SECTIONS } from "./policy.ts";
 import { tenantDb, tenantDbById } from "./tenancy.ts";
 import { acceptInvite, isSaasMode, loginPassword, signupCompany } from "./accounts.ts";
+import { isPlatformAdmin } from "./platform.ts";
 import { HttpError, type Actor, type Ctx, type Env, type Role } from "./types.ts";
 import { audit, iso, json, parseJsonCol, readJson, targeted } from "./util.ts";
 
@@ -248,7 +249,7 @@ async function sessionInfo(ctx: WebCtx, req: Request, sess: Session): Promise<Re
       caps: Object.fromEntries(Object.keys(CAPS).map((c) => [c, can(m.role, c as keyof typeof CAPS)])) });
   }
   const base = publicBase(ctx, req);
-  return json({ actor: { email: sess.actor.email, id: sess.actor.sub }, csrf: sess.csrf, via: sess.via, expires_at: iso(sess.expires),
+  return json({ actor: { email: sess.actor.email, id: sess.actor.sub, platform_admin: isPlatformAdmin(ctx.env, sess.actor) }, csrf: sess.csrf, via: sess.via, expires_at: iso(sess.expires),
     memberships: out, server: { origin: base.origin, directory: !!ctx.env.DIRECTORY_REALM, realm: ctx.env.DIRECTORY_REALM ?? null, saas_mode: isSaasMode(ctx.env), signup: ctx.env.ALLOW_SIGNUP === "1" } });
 }
 function loginOptions(ctx: WebCtx) {

@@ -33,12 +33,14 @@ export async function verifyStripeSignature(rawBody: string, sigHeader: string, 
 }
 
 function priceForPlan(env: Env, plan: PlanSpec["id"]): string {
+  if (plan === "usage" && env.STRIPE_PRICE_USAGE) return env.STRIPE_PRICE_USAGE;
   if (plan === "team" && env.STRIPE_PRICE_TEAM) return env.STRIPE_PRICE_TEAM;
   if (plan === "enterprise" && env.STRIPE_PRICE_ENTERPRISE) return env.STRIPE_PRICE_ENTERPRISE;
   throw new HttpError(400, "stripe_price_missing", `No Stripe price configured for plan "${plan}".`);
 }
 
 function planForPrice(env: Env, priceId: string): PlanSpec["id"] | null {
+  if (priceId && priceId === env.STRIPE_PRICE_USAGE) return "usage";
   if (priceId && priceId === env.STRIPE_PRICE_TEAM) return "team";
   if (priceId && priceId === env.STRIPE_PRICE_ENTERPRISE) return "enterprise";
   return null;
@@ -48,7 +50,7 @@ export async function createCheckoutSession(ctx: Ctx, tenantId: string, actorLab
   if (!isSaasMode(ctx.env) || !ctx.env.STRIPE_SECRET_KEY)
     throw new HttpError(400, "billing_not_configured", "Stripe billing is not configured on this server.");
   const plan = String(body.plan ?? "") as PlanSpec["id"];
-  if (plan !== "team" && plan !== "enterprise") throw new HttpError(400, "bad_field", "plan must be team or enterprise");
+  if (plan !== "usage" && plan !== "team" && plan !== "enterprise") throw new HttpError(400, "bad_field", "plan must be usage, team, or enterprise");
   const price = priceForPlan(ctx.env, plan);
   const t = await ctx.env.DB.prepare("SELECT name, billing_email FROM tenants WHERE id=?").bind(tenantId).first<{ name: string; billing_email: string | null }>();
   if (!t) throw new HttpError(404, "no_tenant");
@@ -90,11 +92,13 @@ export async function handleStripeWebhook(ctx: Ctx, req: Request): Promise<Respo
   if (ev.type === "checkout.session.completed") {
     const tenantId = String(obj.metadata?.tenant_id ?? obj.client_reference_id ?? "");
     const plan = String(obj.metadata?.plan ?? "") as PlanSpec["id"];
-    if (tenantId && (plan === "team" || plan === "enterprise")) {
+    if (tenantId && (plan === "usage" || plan === "team" || plan === "enterprise")) {
       const seatLimit = PLANS[plan].seat_limit;
       const email = typeof obj.customer_details?.email === "string" ? obj.customer_details.email.toLowerCase() : null;
-      await ctx.env.DB.prepare("UPDATE tenants SET plan=?, seat_limit=?, billing_email=COALESCE(?, billing_email) WHERE id=?")
-        .bind(plan, seatLimit, email, tenantId).run();
+      const customerId = typeof obj.customer === "string" ? obj.customer : null;
+      const subId = typeof obj.subscription === "string" ? obj.subscription : null;
+      await ctx.env.DB.prepare("UPDATE tenants SET plan=?, seat_limit=?, billing_email=COALESCE(?, billing_email), stripe_customer_id=COALESCE(?, stripe_customer_id), stripe_subscription_id=COALESCE(?, stripe_subscription_id) WHERE id=?")
+        .bind(plan, seatLimit, email, customerId, subId, tenantId).run();
       await audit(ctx, tenantId, "stripe:webhook", "tenant.plan.update", `${plan} (checkout.session.completed)`);
     }
   } else if (ev.type === "customer.subscription.updated") {
