@@ -9,13 +9,14 @@ const roleName = (r) => (ROLES.find((x) => x[0] === norm(r)) || [r, r])[1];
 
 export async function view(app) {
   const manage = app.can("admins.manage");
-  const [devs, syncedGroups, admins, tokens, invites, plan] = await Promise.all([
+  const [devs, syncedGroups, admins, tokens, invites, plan, platform] = await Promise.all([
     app.can("devices.read") ? app.data.devices() : [],
     app.can("devices.read") ? app.data.groups().catch(() => null) : null,
     app.can("admins.read") ? app.data.admins().catch(() => []) : [],
     manage ? app.data.scimTokens().catch(() => []) : [],
     manage ? app.data.invites().catch(() => []) : [],
     app.can("tenant.read") ? app.data.plan().catch(() => null) : null,
+    app.session.actor?.platform_admin ? api("GET", "/v1/platform/tenants").catch(() => null) : null,
   ]);
   const groupRows = syncedGroups ?? [...groupsOf(devs.filter((d) => d.status === "active")).entries()].map(([name, ds]) => ({
     name, display_name: name, source: "devices", mapped_role: null, devices: ds.map((d) => d.hostname),
@@ -111,15 +112,15 @@ export async function view(app) {
         try { await api("DELETE", `/v1/invites/${i.id}`); app.data.invalidate(); toast("Invite revoked"); app.refresh(); } catch (e) { toast(e.message, true); }
       }, { cls: "danger sm" }) : null }], invites, { label: "Team invites", empty: "No invite links created yet." }))) : null;
 
-  // SaaS Plan & seats (hidden completely in self-hosted mode)
+  // SaaS Plan, usage metering (first 5 devices free), and BYO-server/AD management info (hidden in self-hosted mode)
   const planSel = plan?.saas_mode ? h("select", { "aria-label": "Plan" },
-    (plan.available_plans || []).map((p) => h("option", { value: p.id, selected: p.id === plan.plan }, `${p.label} (${p.seat_limit == null ? "unlimited" : p.seat_limit + " devices"})`))) : null;
-  const planCard = plan?.saas_mode ? card("Plan & device seats", { icon: "org",
-    sub: `${plan.active_devices} active device${plan.active_devices === 1 ? "" : "s"} of ${plan.seat_limit == null ? "unlimited" : plan.seat_limit} on the ${plan.label} plan.` },
+    (plan.available_plans || []).map((p) => h("option", { value: p.id, selected: p.id === plan.plan }, p.label))) : null;
+  const planCard = plan?.saas_mode ? card("Plan, usage & connected infrastructure", { icon: "org",
+    sub: `First ${plan.free_devices ?? 5} devices are free. ${plan.active_devices} active (${plan.billable_devices ?? 0} billable) · ${plan.usage?.checkins ?? 0} server check-ins in ${plan.usage?.month || "this month"}. Connect your own Obuntu Directory, AD, or servers via --with-directory and manage them from this panel.` },
     app.can("tenant.manage") ? h("div", { class: "form-row" }, field("Subscription tier", planSel),
       h("div", { class: "f end" }, btn(plan.stripe_enabled ? "Continue to Stripe Checkout" : "Update plan", async () => {
         try {
-          if (plan.stripe_enabled && (planSel.value === "team" || planSel.value === "enterprise")) {
+          if (plan.stripe_enabled && (planSel.value === "usage" || planSel.value === "team" || planSel.value === "enterprise")) {
             const r = await api("POST", "/v1/billing/checkout", { plan: planSel.value });
             if (r.url) location.href = r.url;
             return;
@@ -128,7 +129,21 @@ export async function view(app) {
         } catch (e) { toast(e.message, true); }
       }, { cls: "primary" }))) : null) : null;
 
-  return h("div", { class: "stack-y" }, strip, planCard, adminsCard, invitesCard, groupsCard, scimCard);
+  // Platform Super-Admin card (visible only to PLATFORM_ADMIN_EMAILS)
+  const platformCard = platform ? card("Platform super-admin · All organisations", { icon: "lock", count: platform.tenants.length, flush: !!platform.tenants.length,
+    sub: `All companies on this SaaS control plane (${platform.month}). First ${platform.free_devices} devices free per company.` },
+    table([
+      { head: "Company", cell: (t) => h("span", {}, h("strong", {}, t.name), t.suspended ? " " : "", t.suspended ? pill("Suspended", "bad") : null), sort: (t) => t.name },
+      { head: "Plan", cell: (t) => pill(t.plan, t.plan === "free" ? "" : "info") },
+      { head: "Devices", num: true, cell: (t) => `${t.active_devices} (${t.billable_devices} billable)` },
+      { head: "Check-ins", num: true, cell: (t) => String(t.usage?.checkins ?? 0) },
+      { head: "Billing e-mail", cell: (t) => t.billing_email || "-" },
+      { head: "", cls: "act", cell: (t) => btn(t.suspended ? "Restore" : "Suspend", async () => {
+        try { await api("PATCH", `/v1/platform/tenants/${t.id}`, { suspended: !t.suspended }); toast(t.suspended ? "Restored" : "Suspended"); app.refresh(); } catch (e) { toast(e.message, true); }
+      }, { cls: t.suspended ? "sm" : "danger sm" }) }],
+    platform.tenants, { label: "All organisations", empty: "No organisations yet." })) : null;
+
+  return h("div", { class: "stack-y" }, strip, platformCard, planCard, adminsCard, invitesCard, groupsCard, scimCard);
 }
 function roleSel(app, a) {
   const s = h("select", { class: "sm", "aria-label": `Role of ${a.email || a.id}` }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === norm(a.role) }, t)));
