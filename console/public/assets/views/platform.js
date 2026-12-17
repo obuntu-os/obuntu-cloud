@@ -11,8 +11,8 @@ export async function view(app) {
   }
 
   const [tenantsRes, billingRes] = await Promise.all([
-    api("/v1/platform/tenants"),
-    api("/v1/platform/billing-config"),
+    api("GET", "/v1/platform/tenants"),
+    api("GET", "/v1/platform/billing-config"),
   ]);
 
   const msg = h("div", { "aria-live": "polite" });
@@ -26,7 +26,7 @@ export async function view(app) {
       saveBtn.disabled = true; clear(msg);
       try {
         const seat_limit = limitIn.value.trim() === "" ? null : Number(limitIn.value);
-        await api(`/v1/platform/tenants/${encodeURIComponent(t.id)}`, { method: "PATCH", body: { plan: planSel.value, seat_limit } });
+        await api("PATCH", `/v1/platform/tenants/${encodeURIComponent(t.id)}`, { plan: planSel.value, seat_limit });
         clear(msg, banner(`Updated ${t.name} to ${planSel.value} (${seat_limit ?? "unlimited"} devices).`, "ok"));
       } catch (e) { clear(msg, banner(e.message || "Update failed.", "bad")); }
       finally { saveBtn.disabled = false; }
@@ -35,7 +35,7 @@ export async function view(app) {
     const supBtn = h("button", { type: "button", class: "ghost", onclick: async () => {
       supBtn.disabled = true; clear(msg); clear(diagBox);
       try {
-        const d = await api(`/v1/platform/tenants/${encodeURIComponent(t.id)}/support`);
+        const d = await api("GET", `/v1/platform/tenants/${encodeURIComponent(t.id)}/support`);
         clear(diagBox, card(`Support diagnostics · ${d.name}`,
           h("p", { class: "muted" }, `Consent grant active until ${d.grant_until}. Showing ${d.devices.length} device(s).`),
           table(["Device ID", "Ring", "Status", "Key", "Identity"],
