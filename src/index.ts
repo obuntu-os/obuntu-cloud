@@ -9,6 +9,7 @@ import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
 import { pruneStaleState } from "./maintenance.ts";
 import { handleScim } from "./scim.ts";
+import { handleStripeWebhook } from "./billing.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
 type Handler = (ctx: Ctx, req: Request, ...p: string[]) => Promise<Response>;
@@ -27,6 +28,8 @@ add("GET", "/v1/tenant", admin.tenantInfo);
 add("PATCH", "/v1/tenant", admin.patchTenant);
 add("GET", "/v1/tenant/plan", admin.getPlan);
 add("PATCH", "/v1/tenant/plan", admin.patchPlan);
+add("POST", "/v1/billing/checkout", admin.createBillingCheckout);
+add("POST", "/v1/billing/webhook", handleStripeWebhook);
 add("PUT", "/v1/tenant/rings", admin.setRings);
 add("POST", "/v1/admins", admin.addAdmin);
 add("GET", "/v1/admins", admin.listAdmins);
