@@ -7,6 +7,7 @@ import * as device from "./device.ts";
 import { renewExpiring } from "./policy.ts";
 import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
+import { handleScim } from "./scim.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
 type Handler = (ctx: Ctx, req: Request, ...p: string[]) => Promise<Response>;
@@ -29,6 +30,10 @@ add("GET", "/v1/admins", admin.listAdmins);
 add("PATCH", "/v1/admins/:id", admin.setAdminRole);
 add("DELETE", "/v1/admins/:id", admin.removeAdmin);
 add("POST", "/v1/join-codes", admin.createJoinCode);
+add("GET", "/v1/groups", admin.listTenantGroups);
+add("POST", "/v1/scim/tokens", admin.createTenantScimToken);
+add("GET", "/v1/scim/tokens", admin.listTenantScimTokens);
+add("DELETE", "/v1/scim/tokens/:id", admin.deleteTenantScimToken);
 add("GET", "/v1/devices", admin.listDevices);
 add("GET", "/v1/devices/:id", admin.getDevice);
 add("PATCH", "/v1/devices/:id", admin.patchDevice);
@@ -71,6 +76,7 @@ export async function handle(req: Request, env: Env, over: Partial<Ctx> = {}): P
   const url = new URL(req.url);
   try {
     if (url.pathname === "/healthz") return json({ ok: true });
+    if (url.pathname === "/scim/v2" || url.pathname.startsWith("/scim/v2/")) return await handleScim(ctx, req);
     let pathMatched = false;
     for (const [m, re, h] of routes) {
       const hit = re.exec(url.pathname);
