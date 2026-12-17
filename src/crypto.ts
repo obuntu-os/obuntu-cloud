@@ -81,6 +81,18 @@ export async function ed25519Sign(pkcs8: Uint8Array, msg: Uint8Array): Promise<U
   return new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, msg));
 }
 
+/** Verify a TPM 2.0 attestation quote signature (NIST P-256 raw/SPKI ECDSA-SHA256, or Ed25519). */
+export async function verifyAttestationKey(akPub: Uint8Array, sig: Uint8Array, msg: Uint8Array): Promise<boolean> {
+  if (akPub.length === 32) return ed25519Verify(akPub, sig, msg);
+  try {
+    const fmt = akPub.length === 65 && akPub[0] === 0x04 ? "raw" : "spki";
+    const key = await crypto.subtle.importKey(fmt, akPub, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, sig, msg);
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------- key wrapping (AES-GCM)
 
 async function masterKey(masterB64: string): Promise<CryptoKey> {

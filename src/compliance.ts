@@ -34,6 +34,9 @@ export async function complianceReport(ctx: Ctx, tenantId: string, staleHours: n
       ck.security_updates_pending === 0 && ck.policy_stale !== true;
     return {
       device_id: r.id as string, hostname: r.hostname as string, status: r.status as string, ring: r.ring as string,
+      key_type: (r.key_type as string | undefined) ?? "software",
+      identity_mode: (r.identity_mode as string | undefined) ?? "local",
+      directory_realm: (r.directory_realm as string | null | undefined) ?? null,
       last_seen: r.last_seen ? iso(Number(r.last_seen)) : null, fresh, os_version: ck.os_version ?? null,
       ce_status: ck.ce_status ?? "unknown", security_updates_pending: ck.security_updates_pending ?? null,
       policy_serial: ck.policy_serial ?? null, policy_current: latest?.m ? (ck.policy_serial ?? 0) >= latest.m : null,

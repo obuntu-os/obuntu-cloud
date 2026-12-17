@@ -22,6 +22,15 @@ export const POLICY_SCHEMA: Section[] = [
     { key: "sources", type: "json", label: "Extra sources", hint: "JSON list" },
     { key: "allowed_origins", type: "list[str]", label: "Allowed origins", hint: "one per line" },
     { key: "remove_unlisted", type: "bool", label: "Remove sources that are not listed" }] },
+  { id: "flatpak", label: "Flatpak apps", hint: "Control Flatpak remotes and application allow-lists.", fields: [
+    { key: "enabled", type: "bool", label: "Allow Flatpak" },
+    { key: "allowed_remotes", type: "list[str]", label: "Allowed Flatpak remotes", hint: "one remote name or HTTPS URL per line" },
+    { key: "allowed_apps", type: "list[str]", label: "Allowed Flatpak app IDs", hint: "one reverse-DNS ID per line, e.g. org.mozilla.firefox" },
+    { key: "remove_unlisted", type: "bool", label: "Remove Flatpaks that are not listed" }] },
+  { id: "snap", label: "Snap packages", hint: "Control Snap package installation and allow-lists.", fields: [
+    { key: "enabled", type: "bool", label: "Allow Snap packages" },
+    { key: "allowed_snaps", type: "list[str]", label: "Allowed Snap package names", hint: "one package name per line" },
+    { key: "block_unlisted", type: "bool", label: "Block unlisted Snaps" }] },
   { id: "ai", label: "Obuntu AI", hint: "What Obuntu AI may do.", fields: [
     { key: "mode", type: "enum", label: "AI mode", options: ["local", "hybrid", "cloud"] },
     { key: "allow_cloud_providers", type: "bool", label: "Allow cloud AI" },
@@ -77,6 +86,16 @@ export function checkSection(sec: Section, v: Record<string, unknown>): { errors
     else if ((t === "str" || t === "pem") && (typeof val !== "string" || val.length > 20000)) errors.push(`${where} must be text`);
     else if (t === "list[str]" && !(Array.isArray(val) && val.length <= 200 && val.every((x) => typeof x === "string" && x.length <= 300))) errors.push(`${where} must be a list of text values`);
     else if (t === "json" && (val === null || typeof val !== "object")) errors.push(`${where} must be a list or table`);
+  }
+  if (sec.id === "flatpak" && Array.isArray(v.allowed_apps)) {
+    for (const appId of v.allowed_apps)
+      if (typeof appId === "string" && !/^[A-Za-z0-9_]+(\.[A-Za-z0-9_-]+)+(\.\*)?$/.test(appId))
+        errors.push(`[flatpak] allowed_apps: "${appId}" must be a reverse-DNS app ID (e.g. org.mozilla.firefox)`);
+  }
+  if (sec.id === "snap" && Array.isArray(v.allowed_snaps)) {
+    for (const snap of v.allowed_snaps)
+      if (typeof snap === "string" && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(snap))
+        errors.push(`[snap] allowed_snaps: "${snap}" must be a valid lowercase Snap package name`);
   }
   if (sec.perm) errors.push(...checkPermissions(v));
   return { errors, warnings };

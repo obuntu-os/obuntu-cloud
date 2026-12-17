@@ -1,6 +1,6 @@
 // Device side of the API: enrolment with a one-time join code, signed requests, policy fetch,
 // check-in (inventory + security checks, no personal data), leave.
-import { ed25519Verify, minisignFingerprint, normaliseCode, randomId, sha256hex, unb64, utf8 } from "./crypto.ts";
+import { ed25519Verify, minisignFingerprint, normaliseCode, randomId, sha256hex, unb64, utf8, verifyAttestationKey } from "./crypto.ts";
 import { checkRateLimit, consumeNonce } from "./guard.ts";
 import { tenantDb } from "./tenancy.ts";
 import { HttpError, type Ctx, type D1Like } from "./types.ts";
@@ -12,6 +12,7 @@ const SKEW_MS = 5 * 60_000;
 const OS_RE = /^[A-Za-z0-9 ._()+\/-]{1,64}$/;
 const VER_RE = /^[A-Za-z0-9._+~-]{1,32}$/;
 const CHECK_RE = /^[A-Z]{2,4}-\d{2}$/;
+const REALM_RE = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,124}[A-Za-z0-9])?$/;
 
 /** What a device signs for every request after enrolment. */
 export const signingString = (method: string, pathQuery: string, ts: string, nonce: string, bodyHash: string, deviceId: string) =>
@@ -20,36 +21,63 @@ export const signingString = (method: string, pathQuery: string, ts: string, non
 export async function enrol(ctx: Ctx, req: Request): Promise<Response> {
   const peer = req.headers.get("cf-connecting-ip") ?? "";
   if (peer) await checkRateLimit(ctx, `ip:${peer}`, `enrol:${peer}`, 60, 600);
-  const b = await readJson(req, 8 * 1024);
+  const b = await readJson(req, 16 * 1024);
   const code = normaliseCode(String(b.code ?? ""));
   if (code.length !== 16) throw new HttpError(403, "invalid_code");
   const pubB64 = str(b.device_pubkey, "device_pubkey", /^[A-Za-z0-9+/]{43}=$/);
   const hostname = str(b.hostname, "hostname", HOST_RE, 63);
   const pub = unb64(pubB64);
-  // proof of possession: the device signs the code + its own public key
   const proof = unb64(str(b.proof, "proof", /^[A-Za-z0-9+/=]{80,100}$/));
   if (!(await ed25519Verify(pub, proof, utf8(`obuntu-enrol\n${code}\n${pubB64}\n${hostname}`)))) throw new HttpError(403, "bad_proof");
+
+  const keyType = b.key_type === undefined ? "software" : b.key_type === "tpm2" || b.key_type === "software" ? b.key_type : null;
+  if (!keyType) throw new HttpError(400, "bad_field", "key_type must be software or tpm2");
+  let tpmAttestation: string | null = null;
+  if (keyType === "tpm2") {
+    const akB64 = str(b.tpm_ak_pubkey, "tpm_ak_pubkey", /^[A-Za-z0-9+/=]{40,400}$/, 400);
+    const quoteB64 = str(b.tpm_quote_sig, "tpm_quote_sig", /^[A-Za-z0-9+/=]{60,240}$/, 240);
+    let akBytes: Uint8Array, quoteBytes: Uint8Array;
+    try { akBytes = unb64(akB64); quoteBytes = unb64(quoteB64); } catch { throw new HttpError(400, "bad_field", "invalid base64 TPM attestation"); }
+    if (!(await verifyAttestationKey(akBytes, quoteBytes, utf8(`obuntu-tpm2\n${code}\n${pubB64}\n${hostname}`))))
+      throw new HttpError(403, "bad_tpm_attestation", "TPM 2.0 attestation quote verification failed");
+    tpmAttestation = await sha256hex(akBytes);
+  }
+
+  const identityMode = b.identity_mode === undefined ? "local" : b.identity_mode === "directory" || b.identity_mode === "local" ? b.identity_mode : null;
+  if (!identityMode) throw new HttpError(400, "bad_field", "identity_mode must be local or directory");
+  const directoryRealm = identityMode === "directory"
+    ? str(b.directory_realm, "directory_realm", REALM_RE, 126).toUpperCase()
+    : null;
+
   const deviceId = randomId();
   const hash = await sha256hex(code);
+  const pre = await ctx.env.DB.prepare("SELECT require_tpm FROM join_codes WHERE code_hash=? AND used_at IS NULL AND expires_at>?")
+    .bind(hash, ctx.now).first<{ require_tpm: number }>();
+  if (!pre) throw new HttpError(403, "invalid_code");
+  if (pre.require_tpm && keyType !== "tpm2")
+    throw new HttpError(403, "tpm_required", "this join code requires a TPM 2.0 hardware-backed device key");
+
   // One-use: the claim is a single conditional UPDATE, so two devices cannot both win it.
   const claimed = await ctx.env.DB.prepare(
-    "UPDATE join_codes SET used_at=?, used_by_device=? WHERE code_hash=? AND used_at IS NULL AND expires_at>? RETURNING tenant_id, ring, groups")
-    .bind(ctx.now, deviceId, hash, ctx.now).first<{ tenant_id: string; ring: string; groups: string }>();
+    "UPDATE join_codes SET used_at=?, used_by_device=? WHERE code_hash=? AND used_at IS NULL AND expires_at>? AND (require_tpm=0 OR ?=1) RETURNING tenant_id, ring, groups")
+    .bind(ctx.now, deviceId, hash, ctx.now, keyType === "tpm2" ? 1 : 0).first<{ tenant_id: string; ring: string; groups: string }>();
   if (!claimed) throw new HttpError(403, "invalid_code");        // wrong, used and expired look the same
   const t = await loadTenant(ctx, claimed.tenant_id);
   const db = await tenantDb(ctx, t);
-  await db.prepare("INSERT INTO devices (id, tenant_id, hostname, pubkey, ring, groups, enrolled_at) VALUES (?,?,?,?,?,?,?)")
-    .bind(deviceId, t.id, hostname, pubB64, claimed.ring, claimed.groups, ctx.now).run();
+  await db.prepare(
+    "INSERT INTO devices (id, tenant_id, hostname, pubkey, key_type, tpm_attestation, identity_mode, directory_realm, ring, groups, enrolled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+  ).bind(deviceId, t.id, hostname, pubB64, keyType, tpmAttestation, identityMode, directoryRealm, claimed.ring, claimed.groups, ctx.now).run();
   await ctx.env.DB.prepare("INSERT OR REPLACE INTO device_routes (device_id, tenant_id) VALUES (?,?)")
     .bind(deviceId, t.id).run();
-  await audit(ctx, t.id, `device:${deviceId}`, "device.enrol", hostname, db);
+  await audit(ctx, t.id, `device:${deviceId}`, "device.enrol", `${hostname} (${keyType}, ${identityMode}${directoryRealm ? ":" + directoryRealm : ""})`, db);
   return json({
     device_id: deviceId, org: t.name, tenant_pubkey: t.signing_pub, fingerprint: await minisignFingerprint(t.signing_pub),
-    ring: claimed.ring, groups: parseJsonCol(claimed.groups, []), interval_seconds: INTERVAL_SECONDS,
+    ring: claimed.ring, groups: parseJsonCol(claimed.groups, []), key_type: keyType,
+    identity_mode: identityMode, directory_realm: directoryRealm, interval_seconds: INTERVAL_SECONDS,
   }, 201);
 }
 
-export interface AuthedDevice extends DeviceRow { pubkey: string; status: string; db: D1Like }
+export interface AuthedDevice extends DeviceRow { pubkey: string; key_type?: string; status: string; db: D1Like }
 
 /** Verify the Ed25519 signature on a device request, its freshness and its nonce. */
 export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promise<AuthedDevice> {
@@ -62,7 +90,7 @@ export async function authDevice(ctx: Ctx, req: Request, rawBody: string): Promi
   if (!route) throw new HttpError(401, "unauthenticated");
   const t = await loadTenant(ctx, route.tenant_id);
   const db = await tenantDb(ctx, t);
-  const d = await db.prepare("SELECT id, tenant_id, hostname, ring, groups, pubkey, status FROM devices WHERE id=? AND tenant_id=?")
+  const d = await db.prepare("SELECT id, tenant_id, hostname, ring, groups, pubkey, key_type, status FROM devices WHERE id=? AND tenant_id=?")
     .bind(deviceId, t.id).first<Omit<AuthedDevice, "db">>();
   if (!d) throw new HttpError(401, "unauthenticated");
   if (Math.abs(Number(ts) - ctx.now) > SKEW_MS) throw new HttpError(401, "clock_skew", "device clock is more than 5 minutes off");
@@ -99,10 +127,15 @@ export function sanitiseCheckin(b: Record<string, unknown>) {
     arch: word(b.arch, /^[a-z0-9_]{1,16}$/), updates_pending: count(b.updates_pending),
     security_updates_pending: count(b.security_updates_pending), reboot_required: bool(b.reboot_required),
     disk_encrypted: bool(b.disk_encrypted), secure_boot: bool(b.secure_boot), firewall_enabled: bool(b.firewall_enabled),
+    tpm_backed: bool(b.tpm_backed),
+    identity_mode: word(b.identity_mode, /^(local|directory)$/),
+    directory_realm: typeof b.directory_realm === "string" && REALM_RE.test(b.directory_realm) ? b.directory_realm.toUpperCase() : null,
     policy_serial: count(b.policy_serial), policy_stale: bool(b.policy_stale),
     ce_status: word(b.ce_status, /^(PASS|WARN|FAIL|unknown)$/) ?? "unknown", checks,
   };
 }
+
+const ACTION_STATES = new Set(["delivered", "approved_locally", "declined_locally", "completed"]);
 
 export async function checkin(ctx: Ctx, req: Request): Promise<Response> {
   const raw = await req.text();
@@ -112,14 +145,81 @@ export async function checkin(ctx: Ctx, req: Request): Promise<Response> {
   try { b = raw ? JSON.parse(raw) : {}; } catch { throw new HttpError(400, "bad_json"); }
   if (!b || typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "bad_json");
   const clean = sanitiseCheckin(b);
-  await d.db.prepare("UPDATE devices SET last_seen=?, last_checkin=? WHERE id=?").bind(ctx.now, JSON.stringify(clean), d.id).run();
+  if (clean.identity_mode) {
+    const realm = clean.identity_mode === "directory" ? clean.directory_realm : null;
+    await d.db.prepare("UPDATE devices SET last_seen=?, last_checkin=?, identity_mode=?, directory_realm=COALESCE(?, CASE WHEN ?='local' THEN NULL ELSE directory_realm END) WHERE id=?")
+      .bind(ctx.now, JSON.stringify(clean), clean.identity_mode, realm, clean.identity_mode, d.id).run();
+  } else {
+    await d.db.prepare("UPDATE devices SET last_seen=?, last_checkin=? WHERE id=?").bind(ctx.now, JSON.stringify(clean), d.id).run();
+  }
+
   const acks = Array.isArray(b.ack) ? b.ack.filter((x) => typeof x === "string" && /^[0-9a-f]{32}$/.test(x)).slice(0, 20) : [];
-  for (const a of acks)
-    await d.db.prepare("UPDATE device_actions SET acked_at=? WHERE id=? AND device_id=? AND tenant_id=? AND acked_at IS NULL")
-      .bind(ctx.now, a, d.id, d.tenant_id).run();
-  const { results } = await d.db.prepare("SELECT id, kind FROM device_actions WHERE device_id=? AND tenant_id=? AND acked_at IS NULL ORDER BY requested_at LIMIT 10")
+  for (const a of acks) {
+    await d.db.prepare(
+      "UPDATE device_actions SET acked_at=?, updated_at=?, state = CASE WHEN kind='lock' THEN 'completed' ELSE 'delivered' END WHERE id=? AND device_id=? AND tenant_id=? AND acked_at IS NULL AND state='queued'",
+    ).bind(ctx.now, ctx.now, a, d.id, d.tenant_id).run();
+  }
+
+  if (Array.isArray(b.action_reports)) {
+    for (const rep of b.action_reports.slice(0, 20)) {
+      if (!rep || typeof rep !== "object") continue;
+      const aid = String((rep as Record<string, unknown>).id ?? "");
+      const status = String((rep as Record<string, unknown>).status ?? "");
+      if (!/^[0-9a-f]{32}$/.test(aid) || !ACTION_STATES.has(status)) continue;
+      const row = await d.db.prepare("SELECT kind, state FROM device_actions WHERE id=? AND device_id=? AND tenant_id=?")
+        .bind(aid, d.id, d.tenant_id).first<{ kind: string; state: string }>();
+      if (!row || row.state === "cancelled" || row.state === "completed") continue;
+      await d.db.prepare("UPDATE device_actions SET acked_at=COALESCE(acked_at, ?), updated_at=?, state=? WHERE id=? AND device_id=? AND tenant_id=?")
+        .bind(ctx.now, ctx.now, status, aid, d.id, d.tenant_id).run();
+      if (status !== "delivered") {
+        await audit(ctx, d.tenant_id, `device:${d.id}`, `device.${row.kind}.${status}`, `${d.hostname} (${aid})`, d.db);
+      }
+      if (row.kind === "wipe_request" && status === "completed") {
+        await d.db.prepare("UPDATE devices SET status='revoked' WHERE id=? AND tenant_id=?").bind(d.id, d.tenant_id).run();
+      }
+    }
+  }
+
+  const { results } = await d.db.prepare("SELECT id, kind FROM device_actions WHERE device_id=? AND tenant_id=? AND acked_at IS NULL AND state='queued' ORDER BY requested_at LIMIT 10")
     .bind(d.id, d.tenant_id).all<{ id: string; kind: string }>();
-  return json({ ok: true, actions: results, interval_seconds: INTERVAL_SECONDS, server_time: ctx.now });
+  const { results: cancelled } = await d.db.prepare(
+    "SELECT id FROM device_actions WHERE device_id=? AND tenant_id=? AND state='cancelled' AND acked_at IS NOT NULL AND cancel_delivered_at IS NULL LIMIT 10",
+  ).bind(d.id, d.tenant_id).all<{ id: string }>();
+  for (const c of cancelled) {
+    await d.db.prepare("UPDATE device_actions SET cancel_delivered_at=? WHERE id=? AND tenant_id=?").bind(ctx.now, c.id, d.tenant_id).run();
+  }
+  return json({ ok: true, actions: results, cancel_actions: cancelled.map((c) => c.id), interval_seconds: INTERVAL_SECONDS, server_time: ctx.now });
+}
+
+export async function rotateKey(ctx: Ctx, req: Request): Promise<Response> {
+  const raw = await req.text();
+  if (raw.length > 16 * 1024) throw new HttpError(413, "too_large");
+  const d = await authDevice(ctx, req, raw);
+  let b: Record<string, unknown> = {};
+  try { b = raw ? JSON.parse(raw) : {}; } catch { throw new HttpError(400, "bad_json"); }
+  const newPubB64 = str(b.new_pubkey, "new_pubkey", /^[A-Za-z0-9+/]{43}=$/);
+  const proof = unb64(str(b.proof, "proof", /^[A-Za-z0-9+/=]{80,100}$/));
+  if (!(await ed25519Verify(unb64(newPubB64), proof, utf8(`obuntu-rotate\n${d.id}\n${newPubB64}`))))
+    throw new HttpError(403, "bad_proof");
+  const curType = d.key_type ?? "software";
+  const nextType = b.key_type === undefined ? curType : b.key_type === "tpm2" || b.key_type === "software" ? b.key_type : null;
+  if (!nextType) throw new HttpError(400, "bad_field", "key_type must be software or tpm2");
+  if (curType === "tpm2" && nextType !== "tpm2")
+    throw new HttpError(409, "tpm_downgrade_refused", "a TPM 2.0 device cannot downgrade to a software key");
+  let tpmAttestation: string | null = null;
+  if (nextType === "tpm2") {
+    const akB64 = str(b.tpm_ak_pubkey, "tpm_ak_pubkey", /^[A-Za-z0-9+/=]{40,400}$/, 400);
+    const quoteB64 = str(b.tpm_quote_sig, "tpm_quote_sig", /^[A-Za-z0-9+/=]{60,240}$/, 240);
+    let akBytes: Uint8Array, quoteBytes: Uint8Array;
+    try { akBytes = unb64(akB64); quoteBytes = unb64(quoteB64); } catch { throw new HttpError(400, "bad_field", "invalid base64 TPM attestation"); }
+    if (!(await verifyAttestationKey(akBytes, quoteBytes, utf8(`obuntu-tpm2-rotate\n${d.id}\n${newPubB64}`))))
+      throw new HttpError(403, "bad_tpm_attestation", "TPM 2.0 attestation quote verification failed");
+    tpmAttestation = await sha256hex(akBytes);
+  }
+  await d.db.prepare("UPDATE devices SET pubkey=?, key_type=?, tpm_attestation=COALESCE(?, tpm_attestation) WHERE id=? AND tenant_id=?")
+    .bind(newPubB64, nextType, tpmAttestation, d.id, d.tenant_id).run();
+  await audit(ctx, d.tenant_id, `device:${d.id}`, "device.key.rotate", `${d.hostname} (${nextType})`, d.db);
+  return json({ ok: true, key_type: nextType });
 }
 
 export async function leave(ctx: Ctx, req: Request): Promise<Response> {

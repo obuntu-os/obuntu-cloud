@@ -10,18 +10,19 @@ export async function view(app) {
     const ring = h("select", {}, Object.keys(t.rings).map((r) => h("option", { value: r }, r)));
     const groups = h("input", { type: "text", placeholder: "finance, laptops" });
     const mins = h("input", { type: "number", min: 1, max: 1440, value: 60 });
+    const reqTpm = h("input", { type: "checkbox", "aria-label": "Require TPM 2.0 hardware key" });
     const go = h("button", { type: "button", class: "primary", onclick: async () => {
       try {
-        const r = await api("POST", "/v1/join-codes", { ring: ring.value, ttl_minutes: Number(mins.value), groups: groups.value.split(",").map((x) => x.trim()).filter(Boolean) });
+        const r = await api("POST", "/v1/join-codes", { ring: ring.value, ttl_minutes: Number(mins.value), groups: groups.value.split(",").map((x) => x.trim()).filter(Boolean), require_tpm: reqTpm.checked });
         app.data.invalidate();
-        const cmd = `obuntu-enterprise join --cloud ${app.session.server.origin} --code ${r.code} --fingerprint ${t.fingerprint}`;
-        clear(result, banner("This code is shown once and works for one computer.", "warn"), h("p", {}, "Code: ", h("code", { class: "mono" }, r.code)),
+        const cmd = `obuntu-enterprise join --cloud ${app.session.server.origin} --code ${r.code} --fingerprint ${t.fingerprint}${r.require_tpm ? " --tpm" : ""}`;
+        clear(result, banner("This code is shown once and works for one computer.", "warn"), h("p", {}, "Code: ", h("code", { class: "mono" }, r.code), r.require_tpm ? " " : "", r.require_tpm ? pill("TPM 2.0 required", "info") : null),
           h("p", {}, "On the computer: open Setup → Security → Organisation → Join Obuntu Cloud, or run:"), h("pre", {}, cmd),
           h("p", { class: "hint" }, `Valid until ${new Date(r.expires_at).toLocaleString()}`));
       } catch (e) { toast(e.message, true); }
     } }, "Create a join code");
-    out.append(h("div", { class: "card" }, h("h2", {}, "Add a computer"), h("p", { class: "muted" }, "Create a one-time code, then enter it on the computer you want to manage."),
-      h("div", { class: "row" }, field("Update ring", ring), field("Groups", groups, "separate with commas"), field("Valid for (minutes)", mins)), go, result));
+    out.append(h("div", { class: "card" }, h("h2", {}, "Add a computer"), h("p", { class: "muted" }, "Create a one-time code, then enter it on the computer you want to manage. Directory-joined Obuntu PCs can also enrol for Cloud inventory, compliance and remote support."),
+      h("div", { class: "row" }, field("Update ring", ring), field("Groups", groups, "separate with commas"), field("Valid for (minutes)", mins), h("label", { class: "check" }, reqTpm, " Require TPM 2.0 key")), go, result));
   }
   const JUR = [["global", "Global (nearest edge)"], ["eu", "European Union (weur)"], ["uk", "United Kingdom (weur)"], ["us", "United States (enam)"], ["fedramp", "US FedRAMP (enam)"]];
   const jurLabel = (j) => (JUR.find((x) => x[0] === j) || [j, j || "global"])[1];
