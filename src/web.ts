@@ -15,6 +15,7 @@ import { CAPS, can, require_ } from "./roles.ts";
 import { checkSection, PERM, POLICY_SCHEMA } from "./policy-schema.ts";
 import { loadTenant, SECTIONS } from "./policy.ts";
 import { tenantDb, tenantDbById } from "./tenancy.ts";
+import { acceptInvite, isSaasMode, loginPassword, signupCompany } from "./accounts.ts";
 import { HttpError, type Actor, type Ctx, type Env, type Role } from "./types.ts";
 import { audit, iso, json, parseJsonCol, readJson, targeted } from "./util.ts";
 
@@ -248,11 +249,17 @@ async function sessionInfo(ctx: WebCtx, req: Request, sess: Session): Promise<Re
   }
   const base = publicBase(ctx, req);
   return json({ actor: { email: sess.actor.email, id: sess.actor.sub }, csrf: sess.csrf, via: sess.via, expires_at: iso(sess.expires),
-    memberships: out, server: { origin: base.origin, directory: !!ctx.env.DIRECTORY_REALM, realm: ctx.env.DIRECTORY_REALM ?? null } });
+    memberships: out, server: { origin: base.origin, directory: !!ctx.env.DIRECTORY_REALM, realm: ctx.env.DIRECTORY_REALM ?? null, saas_mode: isSaasMode(ctx.env), signup: ctx.env.ALLOW_SIGNUP === "1" } });
 }
 function loginOptions(ctx: WebCtx) {
   const c = consoleIssuer(ctx.env);
-  return { oidc: c ? { name: c.name ?? c.issuer } : null, directory: ctx.env.DIRECTORY_REALM && ctx.dirAuth ? { realm: ctx.env.DIRECTORY_REALM } : null };
+  return {
+    oidc: c ? { name: c.name ?? c.issuer } : null,
+    directory: ctx.env.DIRECTORY_REALM && ctx.dirAuth ? { realm: ctx.env.DIRECTORY_REALM } : null,
+    password: true,
+    signup: ctx.env.ALLOW_SIGNUP === "1",
+    saas_mode: isSaasMode(ctx.env),
+  };
 }
 
 async function pickTenant(ctx: WebCtx, req: Request, cap: keyof typeof CAPS) {
@@ -387,6 +394,27 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
       if (p === "/console/auth/login" && req.method === "GET") { await rateLimit(ctx, `login:${peer || "-"}`, 30, 600); return secure(await oidcLogin(ctx, req), https); }
       if (p === "/console/auth/callback" && req.method === "GET") { await rateLimit(ctx, `login:${peer || "-"}`, 30, 600); return secure(await oidcCallback(ctx, req), https); }
       if (p === "/console/auth/directory" && req.method === "POST") return secure(await directorySignin(ctx, req, peer || "-"), https);
+      if (p === "/console/auth/signup" && req.method === "POST") {
+        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        await rateLimit(ctx, `signup:${peer || "-"}`, 10, 900);
+        const r = await signupCompany(ctx, await readJson(req, 4 * 1024));
+        const s = await createSession(ctx, req, r.actor, "password");
+        return secure(json({ ok: true, csrf: s.csrf, tenant_id: r.tenant_id, name: r.name, fingerprint: r.fingerprint }, 201, { "set-cookie": s.cookie }), https);
+      }
+      if (p === "/console/auth/password" && req.method === "POST") {
+        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        await rateLimit(ctx, `pw:${peer || "-"}`, 15, 900);
+        const actor = await loginPassword(ctx, await readJson(req, 4 * 1024));
+        const s = await createSession(ctx, req, actor, "password");
+        return secure(json({ ok: true, csrf: s.csrf }, 200, { "set-cookie": s.cookie }), https);
+      }
+      if (p === "/console/auth/accept-invite" && req.method === "POST") {
+        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        await rateLimit(ctx, `inv:${peer || "-"}`, 15, 900);
+        const r = await acceptInvite(ctx, await readJson(req, 4 * 1024));
+        const s = await createSession(ctx, req, r.actor, "password");
+        return secure(json({ ok: true, csrf: s.csrf, tenant_id: r.tenant_id, role: r.role }, 200, { "set-cookie": s.cookie }), https);
+      }
       if (p === "/console/auth/logout" && req.method === "POST") {
         if (sess) { await ctx.env.DB.prepare("DELETE FROM sessions WHERE id_hash=?").bind(sess.idHash).run(); }
         return secure(json({ ok: true }, 200, { "set-cookie": setCookie(cookieName(https, "obuntu_session"), "", https, 0, "Strict") }), https);

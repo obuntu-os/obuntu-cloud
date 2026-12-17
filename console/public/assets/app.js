@@ -1,6 +1,6 @@
 // Obuntu Enterprise Center (web): shell, sign-in, routing. No framework, no external requests.
 import { h, clear, banner, field, icon, dot } from "./dom.js";
-import { boot, directoryLogin, logout, setTenant } from "./api.js";
+import { boot, directoryLogin, passwordLogin, signupCompany, acceptInvite, logout, setTenant } from "./api.js";
 import { makeData } from "./data.js";
 
 export const NAV = [
@@ -45,19 +45,77 @@ const brand = (sub) => h("span", { class: "lockup" }, h("img", { src: "assets/lo
 function signin(login, note) {
   openPalette = null;
   const dir = login.directory;
+  const invMatch = /^#\/?invite\/([A-Za-z0-9_-]{20,80})$/.exec(location.hash || "");
+  const err = h("div", { class: "auth-err", "aria-live": "polite" });
+
   const u = h("input", { type: "text", autocomplete: "username", required: true, "aria-label": "User name", spellcheck: "false" });
   const p = h("input", { type: "password", autocomplete: "current-password", required: true, "aria-label": "Password" });
-  const err = h("div", { class: "auth-err", "aria-live": "polite" });
   const submit = h("button", { type: "submit", class: (login.oidc ? "" : "primary ") + "block" }, "Sign in with " + (dir?.realm || "the directory"), icon("arrow"));
-  const form = h("form", { onsubmit: async (e) => {
+  const dirForm = h("form", { onsubmit: async (e) => {
     e.preventDefault(); clear(err); submit.disabled = true;
     try { await directoryLogin(u.value.trim(), p.value); p.value = ""; start(); }
     catch (x) { p.value = ""; clear(err, banner(x.status === 429 ? x.message : "That name or password was not accepted.", "bad")); }
     finally { submit.disabled = false; }
   } }, field("User name", u), field("Password", p), submit);
-  const realm = dir ? dir.realm : login.oidc ? login.oidc.name : null;
+
+  const em = h("input", { type: "email", autocomplete: "email", required: true, placeholder: "you@company.com", "aria-label": "Work e-mail" });
+  const pw = h("input", { type: "password", autocomplete: "current-password", required: true, "aria-label": "Account password" });
+  const pwBtn = h("button", { type: "submit", class: (login.oidc || dir ? "" : "primary ") + "block" }, "Sign in with e-mail", icon("arrow"));
+  const pwForm = h("form", { onsubmit: async (e) => {
+    e.preventDefault(); clear(err); pwBtn.disabled = true;
+    try { await passwordLogin(em.value.trim(), pw.value); pw.value = ""; start(); }
+    catch (x) { pw.value = ""; clear(err, banner(x.status === 429 ? x.message : "That e-mail or password was not accepted.", "bad")); }
+    finally { pwBtn.disabled = false; }
+  } }, field("Work e-mail", em), field("Password", pw), pwBtn);
+
+  const co = h("input", { type: "text", required: true, maxlength: 80, placeholder: "Acme Ltd", "aria-label": "Company name" });
+  const sem = h("input", { type: "email", autocomplete: "email", required: true, placeholder: "owner@company.com", "aria-label": "Owner e-mail" });
+  const spw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 10, placeholder: "At least 10 characters", "aria-label": "New password" });
+  const jur = h("select", { "aria-label": "Data residency" }, [["global", "Global (nearest edge)"], ["uk", "United Kingdom"], ["eu", "European Union"], ["us", "United States"]].map(([v, l]) => h("option", { value: v }, l)));
+  const sBtn = h("button", { type: "submit", class: "primary block" }, "Create company workspace", icon("arrow"));
+  const signupForm = h("form", { onsubmit: async (e) => {
+    e.preventDefault(); clear(err); sBtn.disabled = true;
+    try { await signupCompany({ company: co.value.trim(), email: sem.value.trim(), password: spw.value, jurisdiction: jur.value }); spw.value = ""; location.hash = "#/overview"; start(); }
+    catch (x) { spw.value = ""; clear(err, banner(x.message || "Could not create workspace.", "bad")); }
+    finally { sBtn.disabled = false; }
+  } }, field("Company name", co), field("Work e-mail", sem), field("Password", spw, "10+ characters"), field("Data residency", jur), sBtn);
+
+  const invPw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 10, placeholder: "Choose or confirm password", "aria-label": "Invite password" });
+  const invBtn = h("button", { type: "submit", class: "primary block" }, "Accept invitation", icon("arrow"));
+  const invForm = invMatch ? h("form", { onsubmit: async (e) => {
+    e.preventDefault(); clear(err); invBtn.disabled = true;
+    try { await acceptInvite({ token: invMatch[1], password: invPw.value }); invPw.value = ""; location.hash = "#/overview"; start(); }
+    catch (x) { invPw.value = ""; clear(err, banner(x.message || "Invitation could not be accepted.", "bad")); }
+    finally { invBtn.disabled = false; }
+  } }, field("Password", invPw, "New accounts: at least 10 characters. Existing accounts: enter your current password."), invBtn) : null;
+
+  let mode = invMatch ? "invite" : "signin";
+  const body = h("div", {});
+  const drawBody = () => {
+    clear(err);
+    if (mode === "invite" && invForm) return clear(body, invForm, err);
+    if (mode === "signup") return clear(body, signupForm, err);
+    clear(body,
+      login.oidc ? h("a", { class: "btn primary block", href: "/console/auth/login" }, icon("link"), "Continue with " + login.oidc.name) : null,
+      login.oidc && (dir || login.password) ? h("div", { class: "or" }, h("span", {}, dir ? "or with the directory" : "or with e-mail")) : null,
+      dir ? dirForm : login.password ? pwForm : null,
+      err,
+      !login.oidc && !dir && !login.password ? banner("No sign-in method is configured. See docs/OBUNTU-CLOUD.md.", "warn") : null);
+  };
+  const modeTabs = !invMatch && login.signup ? h("div", { class: "tabs", role: "tablist" },
+    [["signin", "Sign in"], ["signup", "Create company"]].map(([id, label]) => {
+      const b = h("button", { type: "button", role: "tab", "aria-selected": String(mode === id), onclick: () => {
+        mode = id;
+        for (const el of modeTabs.querySelectorAll('[role="tab"]')) el.setAttribute("aria-selected", String(el === b));
+        drawBody();
+      } }, label);
+      return b;
+    })) : null;
+  drawBody();
+
+  const realm = dir ? dir.realm : login.oidc ? login.oidc.name : login.saas_mode ? "Obuntu Cloud" : null;
   const CAPS = [
-    ["users", "Directory & single sign-on", "Active Directory realms and OpenID Connect providers"],
+    ["users", "Directory & single sign-on", "Active Directory realms, OIDC, or built-in company accounts"],
     ["sign", "Signed policy enforcement", "Ed25519 minisign bundles, verified on every computer"],
     ["compliance", "Posture telemetry", "Security checks and update state, not personal content"],
     ["archive", "Cyber Essentials Plus evidence", "Signed, retention-locked snapshots for assessors"],
@@ -73,12 +131,10 @@ function signin(login, note) {
     h("section", { class: "auth-panel" },
       h("div", { class: "auth-card" },
         h("div", { class: "auth-head" }, realm ? h("span", { class: "realm" }, icon(dir ? "org" : "link"), realm) : null,
-          h("h2", {}, "Sign in"), h("p", { class: "muted" }, "Use your organisation account. Administrators only.")),
+          h("h2", {}, invMatch ? "Accept invitation" : "Sign in"), h("p", { class: "muted" }, invMatch ? "Join your organisation's Obuntu Enterprise Center." : "Use your organisation account or create a new company workspace.")),
         note ? banner(note, "bad") : null,
-        login.oidc ? h("a", { class: "btn primary block", href: "/console/auth/login" }, icon("link"), "Continue with " + login.oidc.name) : null,
-        login.oidc && dir ? h("div", { class: "or" }, h("span", {}, "or with the directory")) : null,
-        dir ? form : null, err,
-        !login.oidc && !dir ? banner("No sign-in method is configured. See docs/OBUNTU-CLOUD.md.", "warn") : null),
+        modeTabs,
+        body),
       h("p", { class: "auth-legal" }, "Sessions use an HttpOnly cookie. Every sign-in is written to the audit log."))));
 }
 

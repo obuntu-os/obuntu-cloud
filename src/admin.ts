@@ -12,6 +12,7 @@ import { createArchive, deleteArchive, getArchive, listArchives, signByoArchive 
 import { createScimToken, listGroups, listScimTokens, revokeScimToken } from "./scim.ts";
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, testWebhook, type SnapshotJob } from "./webhooks.ts";
 import { locationHintFor, parseJurisdiction, tenantDb, tenantDbById, validateDbBinding } from "./tenancy.ts";
+import { createInvite, getTenantPlan, listInvites, patchTenantPlan, revokeInvite } from "./accounts.ts";
 
 export interface AdminCtx { actor: Actor; tenantId: string; role: Role; label: string }
 
@@ -506,4 +507,31 @@ export async function removeAdmin(ctx: Ctx, req: Request, id: string): Promise<R
 async function lastOwnerGuard(ctx: Ctx, tenantId: string, id: string) {
   const o = await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM admins WHERE tenant_id=? AND role='owner' AND id<>?").bind(tenantId, id).first<{ n: number }>();
   if (!o || o.n < 1) throw new HttpError(409, "last_owner", "a tenant must keep at least one owner");
+}
+
+export async function createTenantInvite(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  const b = await readJson(req, 4 * 1024);
+  return json(await createInvite(ctx, a.tenantId, a.label, b), 201);
+}
+
+export async function listTenantInvites(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  return json(await listInvites(ctx, a.tenantId));
+}
+
+export async function deleteTenantInvite(ctx: Ctx, req: Request, id: string): Promise<Response> {
+  const a = await member(ctx, req, "admins.manage");
+  return json(await revokeInvite(ctx, a.tenantId, a.label, id));
+}
+
+export async function getPlan(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.read");
+  return json(await getTenantPlan(ctx, a.tenantId));
+}
+
+export async function patchPlan(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await member(ctx, req, "tenant.manage");
+  const b = await readJson(req, 4 * 1024);
+  return json(await patchTenantPlan(ctx, a.tenantId, a.label, b));
 }
