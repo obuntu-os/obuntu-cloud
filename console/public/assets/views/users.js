@@ -117,8 +117,15 @@ export async function view(app) {
   const planCard = plan?.saas_mode ? card("Plan & device seats", { icon: "org",
     sub: `${plan.active_devices} active device${plan.active_devices === 1 ? "" : "s"} of ${plan.seat_limit == null ? "unlimited" : plan.seat_limit} on the ${plan.label} plan.` },
     app.can("tenant.manage") ? h("div", { class: "form-row" }, field("Subscription tier", planSel),
-      h("div", { class: "f end" }, btn("Update plan", async () => {
-        try { await api("PATCH", "/v1/tenant/plan", { plan: planSel.value }); app.data.invalidate(); toast("Plan updated"); app.refresh(); } catch (e) { toast(e.message, true); }
+      h("div", { class: "f end" }, btn(plan.stripe_enabled ? "Continue to Stripe Checkout" : "Update plan", async () => {
+        try {
+          if (plan.stripe_enabled && (planSel.value === "team" || planSel.value === "enterprise")) {
+            const r = await api("POST", "/v1/billing/checkout", { plan: planSel.value });
+            if (r.url) location.href = r.url;
+            return;
+          }
+          await api("PATCH", "/v1/tenant/plan", { plan: planSel.value }); app.data.invalidate(); toast("Plan updated"); app.refresh();
+        } catch (e) { toast(e.message, true); }
       }, { cls: "primary" }))) : null) : null;
 
   return h("div", { class: "stack-y" }, strip, planCard, adminsCard, invitesCard, groupsCard, scimCard);

@@ -76,6 +76,10 @@ export interface Env {
   ALLOW_SIGNUP?: string;
   SAAS_MODE?: string;
   PUBLIC_URL?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PRICE_TEAM?: string;
+  STRIPE_PRICE_ENTERPRISE?: string;
 }
 
 export type Role = "owner" | "admin" | "helpdesk" | "auditor";

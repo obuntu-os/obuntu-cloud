@@ -192,6 +192,7 @@ export async function getTenantPlan(ctx: Ctx, tenantId: string) {
   const planId = (saas ? (t.plan in PLANS ? t.plan : "free") : "selfhost") as PlanSpec["id"];
   return {
     saas_mode: saas,
+    stripe_enabled: saas && Boolean(ctx.env.STRIPE_SECRET_KEY && ctx.env.STRIPE_WEBHOOK_SECRET),
     plan: planId,
     label: PLANS[planId].label,
     seat_limit: saas ? t.seat_limit : null,
