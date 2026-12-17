@@ -58,10 +58,28 @@ export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 // ---------------------------------------------------------------- Ed25519
 
+function lruGet<K, V>(map: Map<K, V>, k: K): V | undefined {
+  const v = map.get(k);
+  if (v !== undefined) { map.delete(k); map.set(k, v); }
+  return v;
+}
+function lruSet<K, V>(map: Map<K, V>, k: K, v: V, max: number): V {
+  if (map.has(k)) map.delete(k);
+  else if (map.size >= max) { const oldest = map.keys().next().value; if (oldest !== undefined) map.delete(oldest); }
+  map.set(k, v);
+  return v;
+}
+
+const ed25519VerifyCache = new Map<string, CryptoKey>();
+
 export async function ed25519Verify(pub: Uint8Array, sig: Uint8Array, msg: Uint8Array): Promise<boolean> {
   if (pub.length !== 32 || sig.length !== 64) return false;
   try {
-    const key = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
+    const cacheKey = b64(pub);
+    let key = lruGet(ed25519VerifyCache, cacheKey);
+    if (!key) {
+      key = lruSet(ed25519VerifyCache, cacheKey, await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]), 1024);
+    }
     return await crypto.subtle.verify({ name: "Ed25519" }, key, sig, msg);
   } catch {
     return false;
@@ -95,10 +113,14 @@ export async function verifyAttestationKey(akPub: Uint8Array, sig: Uint8Array, m
 
 // ---------------------------------------------------------------- key wrapping (AES-GCM)
 
+const masterKeyCache = new Map<string, CryptoKey>();
+
 async function masterKey(masterB64: string): Promise<CryptoKey> {
+  const cached = lruGet(masterKeyCache, masterB64);
+  if (cached) return cached;
   const raw = unb64(masterB64);
   if (raw.length !== 32) throw new Error("MASTER_KEY must be 32 bytes (base64)");
-  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  return lruSet(masterKeyCache, masterB64, await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]), 16);
 }
 export async function wrapKey(masterB64: string, secret: Uint8Array, aad: string): Promise<string> {
   const iv = randomBytes(12);

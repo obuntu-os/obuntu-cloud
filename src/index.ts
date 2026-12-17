@@ -7,6 +7,7 @@ import * as device from "./device.ts";
 import { renewExpiring } from "./policy.ts";
 import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
+import { pruneStaleState } from "./maintenance.ts";
 import { handleScim } from "./scim.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
@@ -100,6 +101,7 @@ export default {
     await renewExpiring(ctx);
     await pruneExpiredArchives(ctx);
     await checkHeldRollouts(ctx);
+    await pruneStaleState(ctx);
   },
   queue: async (batch: MessageBatchLike<QueueJob>, env: Env) => {
     await processQueueBatch(batch, env, { fetchJwks }, (c, tid, actor, params) => createArchive(c, tid, actor, params));
