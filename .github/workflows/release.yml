@@ -1,0 +1,66 @@
+name: Build & Release obuntu-console .deb
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dev dependencies, typecheck, and run tests
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm test
+
+      - name: Build obuntu-console .deb and SHA256SUMS
+        id: deb
+        run: |
+          VER="$(node -p 'require("./package.json").version')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            TAG="v${VER}"
+          fi
+          bash scripts/build-console-deb.sh "${VER}" build/debs
+          (cd build/debs && sha256sum "obuntu-console_${VER}_all.deb" > SHA256SUMS)
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          ls -lh build/debs/
+          cat build/debs/SHA256SUMS
+
+      - name: Publish or update GitHub Release for obuntu.dev APT registry ingestion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.deb.outputs.tag }}
+          VER: ${{ steps.deb.outputs.ver }}
+        run: |
+          DEB="build/debs/obuntu-console_${VER}_all.deb"
+          NOTES="Self-hosted Obuntu Enterprise Center (\`obuntu-console_${VER}_all.deb\`, \`Architecture: all\`) for Ubuntu 26.04 LTS and the signed \`obuntu.dev\` APT repository."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber "${DEB}" build/debs/SHA256SUMS
+            gh release edit "${TAG}" --title "Obuntu Cloud & Enterprise Center ${TAG}" --notes "${NOTES}" --latest
+          else
+            gh release create "${TAG}" "${DEB}" build/debs/SHA256SUMS \
+              --target "${GITHUB_SHA}" \
+              --title "Obuntu Cloud & Enterprise Center ${TAG}" \
+              --notes "${NOTES}" \
+              --latest
+          fi

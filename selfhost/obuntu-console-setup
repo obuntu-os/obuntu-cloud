@@ -5,7 +5,16 @@
 # Needs Node.js 22.18 or newer (it runs the TypeScript directly). Idempotent: safe to run again.
 # --prefix DIR installs under DIR without creating users or touching systemd (used by the tests).
 set -euo pipefail
-src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -f "$here/selfhost/server.ts" ]; then
+  src="$here"
+elif [ -f "$here/../opt/obuntu-console/selfhost/server.ts" ]; then
+  src="$(cd "$here/../opt/obuntu-console" && pwd)"
+elif [ -f /opt/obuntu-console/selfhost/server.ts ]; then
+  src="/opt/obuntu-console"
+else
+  echo "cannot locate obuntu-console files" >&2; exit 1
+fi
 org="" url="" realm="" issuer="" client="" owner="" prefix="" listen="127.0.0.1" port="8787" dry=0
 usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 while [ $# -gt 0 ]; do
@@ -38,9 +47,11 @@ if [ "$real" = 1 ]; then
 fi
 install -d -m 0755 "$app" "$app/console" "$app/src" "$app/selfhost" "$app/migrations"
 install -d -m 0750 "$etc"; install -d -m 0700 "$state"
-cp -f "$src"/src/*.ts "$app/src/"; cp -f "$src"/selfhost/*.ts "$app/selfhost/"; cp -f "$src"/migrations/*.sql "$app/migrations/"
-rm -rf "$app/console/public"; cp -r "$src/console/public" "$app/console/public"
-cp -f "$src/package.json" "$app/package.json"
+if [ "$(cd "$src" && pwd)" != "$(cd "$app" && pwd)" ]; then
+  cp -f "$src"/src/*.ts "$app/src/"; cp -f "$src"/selfhost/*.ts "$app/selfhost/"; cp -f "$src"/migrations/*.sql "$app/migrations/"
+  rm -rf "$app/console/public"; cp -r "$src/console/public" "$app/console/public"
+  cp -f "$src/package.json" "$app/package.json"
+fi
 chmod -R go-w "$app"
 
 env_file="$etc/console.env"
