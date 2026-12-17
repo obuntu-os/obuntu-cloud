@@ -15,6 +15,7 @@ export const NAV = [
   ["diagnostics", "Diagnostics", () => import("./views/diagnostics.js")],
   ["compliance", "Compliance", () => import("./views/compliance.js")],
   ["support", "Remote support", () => import("./views/support.js")],
+  ["platform", "Platform admin", () => import("./views/platform.js")],
 ];
 /** Navigation categories, in rail order. Every NAV id appears exactly once. */
 export const GROUPS = [
@@ -22,6 +23,7 @@ export const GROUPS = [
   ["Directory & endpoints", ["devices", "users", "join"]],
   ["Policy & governance", ["policy", "network", "apps"]],
   ["Security & operations", ["updates", "compliance", "diagnostics", "support"]],
+  ["Platform", ["platform"]],
 ];
 const groupOf = (id) => (GROUPS.find(([, ids]) => ids.includes(id)) || GROUPS[0])[0];
 const navItem = (id) => NAV.find((n) => n[0] === id);
@@ -161,7 +163,7 @@ async function start() {
     clear(side,
       h("div", { class: "side-head" }, h("a", { class: "brand", href: "#/overview" }, brand("Enterprise Center")),
         h("div", { class: "org-badge" }, icon("org"), h("span", { class: "org-n" }, app.tenant.name || "Organisation"), h("span", { class: "org-r" }, app.tenant.role))),
-      h("div", { class: "side-nav" }, GROUPS.map(([cat, ids]) => [
+      h("div", { class: "side-nav" }, GROUPS.filter(([cat]) => cat !== "Platform" || s.actor.platform_admin).map(([cat, ids]) => [
         h("div", { class: "nav-cat" }, cat),
         h("ul", { class: "nav-group" }, ids.map((id) => { const [, label] = navItem(id); return h("li", {},
           h("a", { href: "#/" + id, "aria-current": id === cur[0] ? "page" : null, onclick: () => side.classList.remove("open") }, icon(id), h("span", {}, label))); })),
@@ -174,11 +176,11 @@ async function start() {
       h("button", { type: "button", class: "ic-only", "aria-pressed": String(t === theme()), "aria-label": `Theme: ${label}`, title: `Theme: ${label}`, onclick: () => { applyTheme(t); chrome(); } }, icon(ic))));
     clear(top,
       h("button", { type: "button", class: "ghost ic-only menu-btn", "aria-controls": "side", "aria-label": "Menu", onclick: () => side.classList.toggle("open") }, icon("menu")),
-      h("ol", { class: "crumbs", "aria-label": "Breadcrumb" }, h("li", {}, app.tenant.name || "Organisation"), h("li", {}, groupOf(cur[0])), h("li", { "aria-current": "page" }, cur[1])),
+      h("ol", { class: "crumbs", "aria-label": "Breadcrumb" }, h("li", {}, app.tenant.name || "Organisation"), groupOf(cur[0]) !== cur[1] ? h("li", {}, groupOf(cur[0])) : null, h("li", { "aria-current": "page" }, cur[1])),
       h("button", { type: "button", class: "jump", "aria-label": "Jump to a section or computer", onclick: () => openPalette?.() }, icon("search"), h("span", {}, "Jump to…"), h("kbd", {}, "Ctrl K")),
       h("div", { class: "top-r" }, orgs,
         h("span", { class: "who", title: "Signed in as" }, h("span", { class: "avatar", "aria-hidden": "true" }, (who || "?").slice(0, 1).toUpperCase()),
-          h("span", { class: "who-t" }, `${who} · ${app.tenant.role}`)),
+          h("span", { class: "who-t" }, `${who} · ${s.actor.platform_admin ? "super-admin" : app.tenant.role}`)),
         themes,
         h("button", { type: "button", class: "ghost", "aria-label": "Refresh data", onclick: () => { app.data.invalidate(); draw(); } }, icon("refresh"), h("span", { class: "btn-l" }, "Refresh")),
         h("button", { type: "button", class: "ghost", onclick: async () => { try { await logout(); } catch { /* cookie is cleared by the server anyway */ } location.hash = ""; start(); } }, icon("signout"), h("span", { class: "btn-l" }, "Sign out"))));

@@ -82,3 +82,27 @@ export async function patchPlatformTenant(ctx: Ctx, req: Request, tenantId: stri
   await audit(ctx, tenantId, `platform:${actor.email}`, "platform.tenant.update", `plan=${nextPlan} limit=${nextLimit ?? "unlimited"} suspended=${Boolean(nextSuspended)}`);
   return json({ ok: true, id: tenantId, plan: nextPlan, seat_limit: nextLimit, suspended: Boolean(nextSuspended) });
 }
+
+export async function getPlatformBillingConfig(ctx: Ctx, req: Request): Promise<Response> {
+  await requirePlatformAdmin(ctx, req);
+  const env = ctx.env as unknown as Record<string, string | undefined>;
+  return json({
+    free_device_allowance: 5,
+    providers: {
+      stripe: {
+        name: "Stripe",
+        configured: Boolean(env.STRIPE_SECRET_KEY),
+        has_webhook: Boolean(env.STRIPE_WEBHOOK_SECRET),
+        has_prices: Boolean(env.STRIPE_PRICE_PRO || env.STRIPE_PRICE_ENTERPRISE),
+        webhook_path: "/v1/billing/webhook",
+      },
+      paddle: {
+        name: "Paddle (Merchant of Record)",
+        configured: Boolean(env.PADDLE_API_KEY),
+        has_webhook: Boolean(env.PADDLE_WEBHOOK_SECRET),
+        has_prices: Boolean(env.PADDLE_PRICE_PRO || env.PADDLE_PRICE_ENTERPRISE),
+        webhook_path: "/v1/billing/paddle-webhook",
+      },
+    },
+  });
+}

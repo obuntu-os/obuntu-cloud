@@ -80,7 +80,7 @@ test("the whole console renders from real API data, for an owner and an auditor"
     assert.match(text(), new RegExp(`${sub}@example.com . ${role}`), "shows who and which role");
     const nav = root.find((e) => e.tag === "a" && e.attrs.href?.startsWith("#/") && e.parent?.tag === "li");
     assert.equal(nav.length, 11, "eleven sections in the navigation");
-    assert.equal(mod.NAV.length, 11);
+    assert.equal(mod.NAV.length, 12);
     for (const [id, label] of mod.NAV as [string, string][]) {
       loc.hash = `#/${id}`;
       for (const f of listeners.hashchange ?? []) await f();

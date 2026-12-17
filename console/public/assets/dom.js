@@ -37,6 +37,7 @@ export function svg(tag, attrs, ...kids) {
 const P = (d) => ["path", { d }];
 const ICONS = {
   overview: [P("M1.75 8.5h2.5l2-5 3.5 9 2-4h2.5")],
+  platform: [["rect", { x: 2, y: 2, width: 12, height: 4.5, rx: 1 }], ["rect", { x: 2, y: 9.5, width: 12, height: 4.5, rx: 1 }], P("M5 4.25h.01M5 11.75h.01")],
   devices: [["rect", { x: 1.75, y: 2.25, width: 12.5, height: 8.75, rx: 1.5 }], P("M5.5 13.75h5M8 11v2.75")],
   users: [["circle", { cx: 6, cy: 5.25, r: 2.5 }], P("M1.75 13.5c.55-2.3 2.15-3.5 4.25-3.5s3.7 1.2 4.25 3.5M10.5 2.9a2.4 2.4 0 0 1 0 4.7M12.1 10.2c1.05.5 1.8 1.6 2.15 3.3")],
   join: [P("M9.5 2.25h3a1.25 1.25 0 0 1 1.25 1.25v9a1.25 1.25 0 0 1-1.25 1.25h-3M2.25 8h7.5M7 5.25 9.75 8 7 10.75")],
