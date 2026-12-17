@@ -182,8 +182,25 @@ function deviceView(r: Record<string, unknown>) {
 export async function listDevices(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "devices.read");
   const { db } = await tenantDbById(ctx, a.tenantId);
-  const { results } = await db.prepare("SELECT * FROM devices WHERE tenant_id=? ORDER BY hostname LIMIT 1000").bind(a.tenantId).all();
-  return json({ devices: results.map(deviceView) });
+  const u = new URL(req.url);
+  const limit = Math.min(Math.max(Number(u.searchParams.get("limit") ?? 1000) || 1000, 1), 1000);
+  const after = u.searchParams.get("after") ?? "";
+  const statusFilter = u.searchParams.get("status");
+  const ringFilter = u.searchParams.get("ring");
+
+  const clauses = ["tenant_id=?"];
+  const params: unknown[] = [a.tenantId];
+  if (after) { clauses.push("hostname>?"); params.push(after); }
+  if (statusFilter === "active" || statusFilter === "revoked") { clauses.push("status=?"); params.push(statusFilter); }
+  if (ringFilter && RING_RE.test(ringFilter)) { clauses.push("ring=?"); params.push(ringFilter); }
+  params.push(limit + 1);
+
+  const { results } = await db.prepare(`SELECT * FROM devices WHERE ${clauses.join(" AND ")} ORDER BY hostname LIMIT ?`)
+    .bind(...params).all<Record<string, unknown>>();
+  const hasMore = results.length > limit;
+  const page = hasMore ? results.slice(0, limit) : results;
+  const nextCursor = hasMore ? String(page[page.length - 1].hostname) : null;
+  return json({ devices: page.map(deviceView), next_cursor: nextCursor });
 }
 
 export async function getDevice(ctx: Ctx, req: Request, id: string): Promise<Response> {
@@ -239,10 +256,11 @@ export async function requestAction(ctx: Ctx, req: Request, id: string): Promise
 export async function listActions(ctx: Ctx, req: Request, deviceId?: string): Promise<Response> {
   const a = await member(ctx, req, "devices.read");
   const { db } = await tenantDbById(ctx, a.tenantId);
+  const limit = Math.min(Math.max(Number(new URL(req.url).searchParams.get("limit") ?? (deviceId ? 100 : 200)) || 200, 1), 500);
   const sql = deviceId
-    ? "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? AND a.device_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT 100"
-    : "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT 200";
-  const stmt = deviceId ? db.prepare(sql).bind(a.tenantId, deviceId) : db.prepare(sql).bind(a.tenantId);
+    ? "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? AND a.device_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT ?"
+    : "SELECT a.*, d.hostname FROM device_actions a JOIN devices d ON d.id=a.device_id AND d.tenant_id=a.tenant_id WHERE a.tenant_id=? ORDER BY a.requested_at DESC, a.rowid DESC LIMIT ?";
+  const stmt = deviceId ? db.prepare(sql).bind(a.tenantId, deviceId, limit) : db.prepare(sql).bind(a.tenantId, limit);
   const { results } = await stmt.all<Record<string, unknown>>();
   return json({
     actions: results.map((r) => ({
@@ -423,8 +441,16 @@ export async function testSiemWebhook(ctx: Ctx, req: Request, id: string): Promi
 export async function auditLog(ctx: Ctx, req: Request): Promise<Response> {
   const a = await member(ctx, req, "audit.read");
   const { db } = await tenantDbById(ctx, a.tenantId);
-  const { results } = await db.prepare("SELECT id, at, actor, action, detail FROM audit WHERE tenant_id=? ORDER BY id DESC LIMIT 200").bind(a.tenantId).all();
-  return json({ events: results.map((e) => ({ ...e, at: iso(Number(e.at)) })) });
+  const u = new URL(req.url);
+  const limit = Math.min(Math.max(Number(u.searchParams.get("limit") ?? 200) || 200, 1), 500);
+  const before = Number(u.searchParams.get("before") ?? 0);
+  const { results } = before > 0
+    ? await db.prepare("SELECT id, at, actor, action, detail FROM audit WHERE tenant_id=? AND id<? ORDER BY id DESC LIMIT ?").bind(a.tenantId, before, limit + 1).all<Record<string, unknown>>()
+    : await db.prepare("SELECT id, at, actor, action, detail FROM audit WHERE tenant_id=? ORDER BY id DESC LIMIT ?").bind(a.tenantId, limit + 1).all<Record<string, unknown>>();
+  const hasMore = results.length > limit;
+  const page = hasMore ? results.slice(0, limit) : results;
+  const nextCursor = hasMore ? Number(page[page.length - 1].id) : null;
+  return json({ events: page.map((e) => ({ ...e, at: iso(Number(e.at)) })), next_cursor: nextCursor });
 }
 
 export async function listAdmins(ctx: Ctx, req: Request): Promise<Response> {
