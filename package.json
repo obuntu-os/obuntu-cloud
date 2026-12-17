@@ -2,7 +2,7 @@
   "name": "obuntu-cloud",
   "version": "0.1.0",
   "private": true,
-  "description": "Obuntu Cloud: device-management and signed-policy service for Cloudflare Workers + D1 (prototype, Experimental), with a web console",
+  "description": "Obuntu Cloud: device-management, signed-policy, compliance evidence, SCIM 2.0, and Enterprise Center web console for Cloudflare Workers + D1 or self-hosted SQLite",
   "type": "module",
   "scripts": {
     "test": "node --test --experimental-sqlite test/*.test.ts",

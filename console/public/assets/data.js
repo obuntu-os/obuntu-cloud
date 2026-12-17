@@ -7,6 +7,8 @@ export function makeData() {
     invalidate: () => { cache = new Map(); },
     tenant: () => memo("tenant", () => api("GET", "/v1/tenant")),
     devices: () => memo("devices", () => api("GET", "/v1/devices").then((r) => r.devices)),
+    groups: () => memo("groups", () => api("GET", "/v1/groups").then((r) => r.groups)),
+    scimTokens: () => memo("scimTokens", () => api("GET", "/v1/scim/tokens").then((r) => r.tokens)),
     device: (id) => memo("device:" + id, () => api("GET", "/v1/devices/" + id)),
     actions: () => memo("actions", () => api("GET", "/v1/actions").then((r) => r.actions)),
     compliance: () => memo("compliance", () => api("GET", "/v1/compliance")),

@@ -353,7 +353,7 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
   const peer = req.headers.get("cf-connecting-ip") ?? "";
   try {
     const p = url.pathname;
-    if (!p.startsWith("/v1/") && !p.startsWith("/console/") && p !== "/healthz") {
+    if (!p.startsWith("/v1/") && !p.startsWith("/console/") && !p.startsWith("/scim/") && p !== "/healthz") {
       if (req.method !== "GET" && req.method !== "HEAD") throw new HttpError(405, "method_not_allowed");
       const serve = ctx.assets ?? (env.ASSETS ? (r: Request) => env.ASSETS!.fetch(r) : null);
       if (!serve) throw new HttpError(404, "not_found");

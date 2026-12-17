@@ -1,4 +1,4 @@
-# Obuntu Cloud and self-hosted directories (Experimental)
+# Obuntu Cloud and self-hosted directories
 
 An organisation can manage its Obuntu computers in one of **two ways**. Pick per organisation; the PCs
 enforce the same signed policy either way.
@@ -21,9 +21,9 @@ enforce the same signed policy either way.
 | Good for | Offices that want logins, file shares, one account across PCs | Fleets of laptops with local accounts, small organisations with no IT room, evidence for an assessor |
 | Cost | Your hardware/VM | Cloudflare usage (below), usually a few dollars a month for a small fleet |
 
-A computer belongs to **one** organisation at a time. `obuntu-enterprise join --cloud` refuses a computer that has already
-joined a directory; going the other way, leave Obuntu Cloud before joining a directory (that check is not automatic yet).
-Directory *plus* Cloud on one PC is phase 2.
+A computer can join a self-hosted Obuntu Directory, Obuntu Cloud, or **both together** (`identity_mode = "directory"` with
+`directory_realm`, where the directory handles user Kerberos/LDAP sign-ins while Cloud provides off-network inventory,
+compliance evidence, and remote support).
 
 ## What cannot run on Cloudflare
 
@@ -72,19 +72,23 @@ self-hosted directory and, if its users are off-site, reach it through a tunnel 
    deletes the device key. An administrator can also remove a device from the console: its next request is refused and the PC shows
    "removed by an administrator" (policy already applied stays until it leaves).
 
-### Update rings
+### Update rings and health-gated automatic promotion
 
-`PUT /v1/tenant/rings {"rings": {"early": 0, "standard": 24, "late": 72}}`, then join codes carry a ring
-(`{"ring": "early"}`) and a device can be moved (`PATCH /v1/devices/<id> {"ring": "late"}`). A new policy serial reaches
-each ring after its delay, so a bad change is seen on a few PCs first. A PC never goes back to an older serial.
-Because bundles can also be `targets = ["group:finance"]`, a ring and a group can be combined.
+`PUT /v1/tenant/rings {"rings": {"early": 0, "standard": 24, "late": 72}, "gate": {"enabled": true, "min_pass_ratio": 0.9, "min_soaked": 1}}`,
+then join codes carry a ring (`{"ring": "early"}`) and a device can be moved (`PATCH /v1/devices/<id> {"ring": "late"}`).
+A new policy serial reaches each ring after its delay and — when the canary health gate is enabled — only once earlier
+canary rings have applied that serial and met the minimum security-check pass ratio (`GET /v1/policy/<serial>/rollout`).
+Operators can also pause, resume, or immediately promote any serial (`POST /v1/policy/<serial>/rollout`). Because bundles can
+also be `targets = ["group:finance"]`, a ring and a group can be combined.
 
-### Remote lock and wipe request
+### Remote lock and confirmed wipe lifecycle
 
 `POST /v1/devices/<id>/actions {"kind": "lock"}` locks the screen at the PC's next check-in (within the hour).
-`{"kind": "wipe_request"}` is only **recorded** on the PC (`/var/lib/obuntu/enterprise/wipe-request.json`, shown in the
-Organisation card): Obuntu never erases a disk because a server said so. Actual wipe tooling, with local confirmation,
-is phase 2.
+`{"kind": "wipe_request"}` delivers a wipe prompt to the PC (`queued` → `delivered`), which requires physical local
+confirmation on the computer (`approved_locally` → `completed`, or `declined_locally`): Obuntu never erases a disk
+without local approval. Administrators can inspect live action status (`GET /v1/actions`) or cancel any pending request
+(`DELETE /v1/devices/<id>/actions/<action_id>`), which sends `cancel_actions` on the PC's next check-in. Completing a
+wipe automatically revokes the device's Cloud credential.
 
 ### Compliance export (Cyber Essentials Plus)
 
@@ -105,18 +109,21 @@ certificate**: the CE+ assessor still tests a sample of devices themselves.
 
 ## Security model
 
-* **Device keys.** Each PC has its own Ed25519 key in `/etc/obuntu/enterprise/cloud-device.key` (mode 600, root-only, never
-  printed or sent). Every request is signed over the method, path + query, a millisecond timestamp, a nonce, the body hash
-  and the device id. The service refuses a bad signature, a clock more than 5 minutes off, a replayed nonce and a revoked device.
-  Stealing a device id or a join code is not enough to impersonate a PC.
-* **Signed policy.** The same minisign/Ed25519 bundles as self-hosted policy. The service stores the exact signed bytes and
+* **Device keys and TPM 2.0 attestation.** Each PC has its own Ed25519 key in `/etc/obuntu/enterprise/cloud-device.key`
+  (or a **TPM 2.0 hardware-backed key** attested at enrolment with a NIST P-256 ECDSA / Ed25519 quote; join codes can require
+  hardware keys via `require_tpm: true`, and `POST /v1/device/rotate-key` rotates keys while refusing TPM-to-software downgrades).
+  Every request is signed over the method, path + query, a millisecond timestamp, a nonce, the body hash and the device id.
+  The service refuses a bad signature, a clock more than 5 minutes off, a replayed nonce and a revoked device.
+* **Signed policy.** The same minisign/Ed25519 bundles as self-hosted policy (`lock`, `screen`, `usb`, `firewall`, `apt`,
+  `flatpak`, `snap`, `ai`, `voice`, `browser`, `wifi_8021x`, and `permissions`). The service stores the exact signed bytes and
   never re-serialises them. Devices pin the tenant key at enrolment and refuse bundles signed by anything else. With
   bring-your-own-key a compromised service can *withhold* policy but cannot forge it.
-* **What a policy can do.** Only the sections the enforcers understand; it cannot run commands. It *can* add apt sources and
-  firewall rules, so treat policy-signing access as administrator access (use bring-your-own-key and a hardware token for it).
-* **Tenant isolation.** One D1 database; every table carries `tenant_id` and every query filters on it (tests cover devices,
-  codes, policies, compliance and audit across two tenants). An admin of two tenants must say which with `X-Obuntu-Tenant`.
-  Tenant signing keys are wrapped with AES-GCM bound to the tenant id. For hard isolation phase 2 offers a D1 database per tenant.
+* **What a policy can do.** Only the sections the enforcers understand; it cannot run commands. It *can* add apt/Flatpak/Snap
+  rules and firewall rules, so treat policy-signing access as administrator access (use bring-your-own-key and a hardware token for it).
+* **Tenant isolation and data residency.** Shared tenants live in one D1 database where every table carries `tenant_id` and every
+  query filters on it. For hard isolation, a tenant can bind its own **dedicated D1 / SQLite database** (`db_binding: "DB_..."`,
+  keeping devices, policies, actions, nonces, archives, webhooks and audit rows completely out of the shared database) and set a
+  **jurisdiction** (`global`, `eu`, `uk`, `us`, `fedramp`) forwarded as Durable Object jurisdiction boundaries and location hints.
 * **Admin sign-in.** The Worker accepts an OIDC token (RS256/ES256) from an issuer you list, checks signature against the
   issuer's JWKS, `iss`, `aud` and expiry, and maps `(issuer, sub)` to an admin with a role (`owner`, `admin`, `helpdesk`, `auditor`; the earlier read-only `viewer` is now `auditor`).
   Behind Cloudflare Access the same check is applied to `Cf-Access-Jwt-Assertion`. E-mail invitations bind to the first
@@ -156,27 +163,34 @@ Cloudflare changes prices; the figures below are the structure and rough numbers
 
 | Piece | Used for | Free plan | Paid (Workers Paid, about $5/month) |
 |---|---|---|---|
-| **Workers** | the API | 100k requests/day | 10M requests/month included, then per million |
-| **D1** | tenants, devices, policies, audit | small daily row quotas | large included row reads/writes, 10 GB per database |
-| **R2** (phase 2) | evidence archives, exported reports | 10 GB, no egress fees | per GB beyond |
-| **Durable Objects** (phase 2) | per-tenant rate limiting / nonce store | limited free tier | usage-based |
-| **Queues** (phase 2) | webhooks to a SIEM, async snapshots | none | about 1M operations included |
+| **Workers** | API, web console & SCIM 2.0 | 100k requests/day | 10M requests/month included, then per million |
+| **D1** | control plane & shared/dedicated tenant DBs | small daily row quotas | large included row reads/writes, 10 GB per database |
+| **R2** (`EVIDENCE_BUCKET`) | immutable signed compliance evidence archives | 10 GB, no egress fees | per GB beyond |
+| **Durable Objects** (`GUARD`) | `TenantGuard` per-tenant nonces & rate limits | limited free tier | usage-based |
+| **Queues** (`EVENTS_QUEUE`) | async HMAC-signed SIEM webhooks & snapshots | none (falls back to direct delivery) | about 1M operations included |
 
-Rule of thumb for this design: a PC makes **2 requests/hour** (about 1,500/month) and about 6 D1 row writes per hour.
-1,000 PCs is roughly 1.5M requests and 4M row writes a month (inside the paid plan's included amounts);
-10,000 PCs is roughly 15M requests (a little past the included 10M) and 44M row writes (close to the included amount). The nonce
-table is the main write cost; phase 2 moves it to a Durable Object. Cloudflare Access (the OIDC option) has a free tier
-for small teams; check its current limits.
+Rule of thumb for this design: a PC makes **2 requests/hour** (about 1,500/month). Binding the `TenantGuard` Durable Object
+(`GUARD`) moves device nonces and fixed-window rate limits off D1 into per-tenant Durable Object storage with alarm-driven
+cleanup; when `GUARD`, `EVIDENCE_BUCKET`, or `EVENTS_QUEUE` are omitted (Workers Free or self-hosted SQLite), the service
+transparently falls back to D1 / SQLite and direct delivery.
 
-## Limits (this prototype)
+## Enterprise capabilities
 
-* No web console yet: the admin API is complete and tested, a hosted console with an OIDC login page is phase 2.
-* One D1 database for all tenants; one signing algorithm (minisign legacy `Ed` mode, because Web Crypto has no BLAKE2b).
-  `minisign -S -l` produces it; clients accept both modes.
-* No Cloudflare account was used to build or test this: the Worker runs in tests against an in-memory SQLite database with the
-  same API as D1. It has **not** been deployed or load-tested on Cloudflare.
-* Wipe is a request only. Flatpak/snap allow-lists are not enforced yet (apt origins and browser extension allow-lists are).
-* A PC belongs to one organisation: a directory *or* Cloud.
+* **Signed compliance evidence archives (`POST/GET/DELETE /v1/compliance/archives`):** stores point-in-time Cyber Essentials
+  Plus JSON snapshots in R2 (`EVIDENCE_BUCKET`, or SQLite / `OBUNTU_CONSOLE_EVIDENCE_DIR` on self-hosted servers) with SHA-256
+  verification on read, minisign signatures (`service` or detached `byo`), optional WORM retention locks (`locked: true`), and
+  scheduled pruning once `retain_until` passes.
+* **SIEM webhooks & Queues (`POST/GET/PATCH/DELETE /v1/webhooks`):** forwards structured audit and compliance events to HTTPS
+  SIEM endpoints signed with `X-Obuntu-Signature-256: sha256=<hmac>` (secrets AES-GCM wrapped at rest, private/loopback/metadata
+  SSRF targets blocked), fanning out through Cloudflare Queues (`EVENTS_QUEUE`) with automatic retry on 429/5xx.
+* **SCIM 2.0 provisioning (`/scim/v2/Users`, `/scim/v2/Groups`, `POST /v1/scim/tokens`):** authenticates identity-provider
+  connectors with per-tenant SHA-256 hashed bearer tokens (`scim_...`), synchronises computer/policy target groups (`GET /v1/groups`),
+  provisions console administrators from role-mapped groups (`Domain Admins` / `Obuntu Console Owners`, `Obuntu Console Admins`,
+  `Obuntu Console Helpdesk`, `Obuntu Console Auditors`), and immediately revokes both the `admins` seat and any live browser
+  sessions when a user is deprovisioned.
+* **Deploy status:** no Cloudflare account was used to build or test this repository; tests run locally against in-memory SQLite
+  and structural R2 / Durable Object / Queue adapters (`npm test` and `npm run typecheck`), and nothing is deployed unless an
+  operator chooses to deploy to their own account.
 
 ## Using it
 
@@ -212,7 +226,7 @@ npx wrangler deploy
 (`wrangler d1 export`) and keep `MASTER_KEY` somewhere safe: without it service-signed tenant keys cannot be unwrapped.
 Local testing needs no account: `npm test` (Node 22+), or `npm run dev` after `npm install`.
 
-## Web console (Experimental)
+## Web console
 
 The **Enterprise Center** is also a web page, so an administrator can manage the fleet from any browser. It has the same
 eleven sections as the desktop app (Overview, Devices & inventory, Users & groups, Join / Leave, Policy & permissions,
@@ -279,9 +293,3 @@ open any port, and does not install packages: install `cloudflared` from Cloudfl
 (<https://pkg.cloudflare.com/>), because Obuntu does not add third-party sources on its own. Create the tunnel and its
 private-network routes in the Cloudflare Zero Trust dashboard; the tool only runs the connector. Nothing is configured on
 client PCs by this helper: clients join the WARP or Tailscale network the way your administrator documents.
-
-## Phase 2
-
-Hosted admin console with OIDC login; D1 database per tenant and jurisdiction options; Durable Object rate limiting and nonce store;
-R2 archive of signed evidence reports with retention; Queues for SIEM webhooks; health-gated automatic ring promotion; wipe
-tooling with local confirmation; Flatpak/snap allow-lists; TPM-backed device keys; directory *plus* Cloud on one PC; SCIM group sync.
