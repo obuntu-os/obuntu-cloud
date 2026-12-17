@@ -110,7 +110,10 @@ export async function policyFor(ctx: Ctx, req: Request): Promise<Response> {
   if (!Number.isInteger(have) || have < 0) throw new HttpError(400, "bad_field", "have");
   await d.db.prepare("UPDATE devices SET last_seen=? WHERE id=?").bind(ctx.now, d.id).run();
   const p = await selectPolicy(ctx, await loadTenant(ctx, d.tenant_id), d, have);
-  return p ? json(p) : new Response(null, { status: 204 });
+  if (!p) return new Response(null, { status: 204 });
+  const etag = `"policy-${d.tenant_id}-${p.serial}"`;
+  if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
+  return json(p, 200, { etag });
 }
 
 // The ONLY fields a check-in may carry. Anything else (free text, user names, paths, IPs, MACs,
@@ -188,7 +191,21 @@ export async function checkin(ctx: Ctx, req: Request): Promise<Response> {
   for (const c of cancelled) {
     await d.db.prepare("UPDATE device_actions SET cancel_delivered_at=? WHERE id=? AND tenant_id=?").bind(ctx.now, c.id, d.tenant_id).run();
   }
-  return json({ ok: true, actions: results, cancel_actions: cancelled.map((c) => c.id), interval_seconds: INTERVAL_SECONDS, server_time: ctx.now });
+  let policy: Awaited<ReturnType<typeof selectPolicy>> | undefined;
+  if (b.want_policy === true) {
+    const have = Number.isInteger(b.have_policy) && (b.have_policy as number) >= 0
+      ? (b.have_policy as number)
+      : (clean.policy_serial ?? 0);
+    policy = await selectPolicy(ctx, await loadTenant(ctx, d.tenant_id), d, have);
+  }
+  return json({
+    ok: true,
+    actions: results,
+    cancel_actions: cancelled.map((c) => c.id),
+    ...(b.want_policy === true ? { policy: policy ?? null } : {}),
+    interval_seconds: INTERVAL_SECONDS,
+    server_time: ctx.now,
+  });
 }
 
 export async function rotateKey(ctx: Ctx, req: Request): Promise<Response> {

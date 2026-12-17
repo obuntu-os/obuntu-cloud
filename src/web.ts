@@ -85,11 +85,20 @@ const cookieName = (https: boolean, n: string) => (https ? "__Host-" : "") + n;
 function setCookie(name: string, value: string, https: boolean, maxAge: number, sameSite: "Strict" | "Lax"): string {
   return `${name}=${value}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAge}${https ? "; Secure" : ""}`;
 }
+const hmacKeyCache = new Map<string, CryptoKey>();
 async function hmac(ctx: WebCtx, label: string, data: string): Promise<string> {
-  const keyBytes = utf8(await sha256hex(`${ctx.env.MASTER_KEY}|obuntu-console|${label}`));
-  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const cacheId = `${ctx.env.MASTER_KEY}|${label}`;
+  let k = hmacKeyCache.get(cacheId);
+  if (!k) {
+    const keyBytes = utf8(await sha256hex(`${ctx.env.MASTER_KEY}|obuntu-console|${label}`));
+    k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    if (hmacKeyCache.size >= 32) { const first = hmacKeyCache.keys().next().value; if (first !== undefined) hmacKeyCache.delete(first); }
+    hmacKeyCache.set(cacheId, k);
+  }
   return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", k, utf8(data))));
 }
+const SCHEMA_PAYLOAD = JSON.stringify({ sections: POLICY_SCHEMA.map((x) => (x.perm ? { ...x, catalog: PERM } : x)) });
+const SCHEMA_ETAG = `"schema-${POLICY_SCHEMA.length}-${PERM.caps.length}"`;
 function redirect(to: string, cookiesOut: string[] = []): Response {
   const h = new Headers({ location: to, "cache-control": "no-store" });
   for (const c of cookiesOut) h.append("set-cookie", c);
@@ -396,7 +405,13 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
       }
       if (!sess) return secure(json({ error: "unauthenticated", login: loginOptions(ctx) }, 401), https);
       let m: RegExpExecArray | null;
-      if (p === "/console/api/policy/schema" && req.method === "GET") return secure(json({ sections: POLICY_SCHEMA.map((x) => (x.perm ? { ...x, catalog: PERM } : x)) }), https);
+      if (p === "/console/api/policy/schema" && req.method === "GET") {
+        if (req.headers.get("if-none-match") === SCHEMA_ETAG)
+          return secure(new Response(null, { status: 304, headers: { etag: SCHEMA_ETAG } }), https);
+        return secure(new Response(SCHEMA_PAYLOAD, {
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "private, max-age=300", etag: SCHEMA_ETAG },
+        }), https);
+      }
       if (p === "/console/api/policy/plan" && req.method === "POST") return secure(await planPolicy(ctx, req), https);
       if ((m = /^\/console\/api\/devices\/([0-9a-f]{32})\/actions$/.exec(p)) && req.method === "POST") return secure(await deviceAction(ctx, req, m[1], sess), https);
       if (p === "/console/api/export" && req.method === "GET") return secure(await exportCompliance(ctx, req), https);
