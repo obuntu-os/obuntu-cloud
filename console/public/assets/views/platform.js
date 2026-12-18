@@ -55,7 +55,7 @@ export async function view(app) {
           try {
             const d = await api("GET", `/v1/platform/tenants/${encodeURIComponent(t.id)}/support`);
             clear(diagBox, card(`Support diagnostics · ${d.name}`,
-              h("p", { class: "muted" }, `Consent grant active until ${d.grant_until}. Showing ${d.devices.length} device(s).`),
+              { sub: `Consent grant active until ${d.grant_until}. Showing ${d.devices.length} device(s).` },
               table([
                 { head: "Device ID", cell: (x) => x.id },
                 { head: "Ring", cell: (x) => x.ring },
@@ -85,11 +85,11 @@ export async function view(app) {
   return h("div", { class: "stack" },
     msg,
     card("All organisations & usage",
-      h("p", { class: "muted" }, `Free tier allowance: first ${billingRes.free_device_allowance ?? 5} devices free per organisation. Override any tenant's plan or device limit below.`),
+      { sub: `Free tier allowance: first ${billingRes.free_device_allowance ?? 5} devices free per organisation. Override any tenant's plan or device limit below.` },
       table(tenantCols, tenantsRes.tenants || [], { empty: "No organisations found." })),
     diagBox,
     card("Payment & billing providers (Cards, Apple Pay, Google Pay, SEPA — no PayPal)",
-      h("p", { class: "muted" }, "Connect Stripe (direct card processing) or Paddle (Merchant of Record — handles global VAT/sales tax automatically). Set secrets via wrangler secret put and redeploy."),
+      { sub: "Connect Stripe (direct card processing) or Paddle (Merchant of Record — handles global VAT/sales tax automatically). Set secrets via wrangler secret put and redeploy." },
       table(providerCols, providers, { empty: "No providers configured." }),
       h("pre", { class: "code" },
         "# Stripe (direct cards + SEPA + Apple/Google Pay):\n" +
