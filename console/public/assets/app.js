@@ -15,7 +15,7 @@ export const NAV = [
   ["diagnostics", "Diagnostics", () => import("./views/diagnostics.js")],
   ["compliance", "Compliance", () => import("./views/compliance.js")],
   ["support", "Remote support", () => import("./views/support.js")],
-  ["platform", "Platform admin", () => import("./views/platform.js?v=3")],
+  ["platform", "Platform admin", () => import("./views/platform.js?v=4")],
 ];
 /** Navigation categories, in rail order. Every NAV id appears exactly once. */
 export const GROUPS = [
