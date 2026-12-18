@@ -82,7 +82,7 @@ export async function view(app) {
     { head: "Webhook Endpoint", cell: (pr) => h("code", {}, pr.webhook_path) },
   ];
 
-  return h("div", { class: "stack" },
+  return h("div", { class: "stack-y" },
     msg,
     card("All organisations & usage",
       { sub: `Free tier allowance: first ${billingRes.free_device_allowance ?? 5} devices free per organisation. Override any tenant's plan or device limit below.` },
