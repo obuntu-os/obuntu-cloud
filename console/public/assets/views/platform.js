@@ -127,29 +127,29 @@ export async function view(app) {
       }
     },
   },
-    h("div", { class: "grid2" },
+    h("div", { class: "g2" },
       field("Active payment provider", activeSel),
       field("Free device allowance (per organisation)", freeIn)),
-    h("div", { class: "grid2" },
+    h("div", { class: "g2" },
       field("Stripe Secret Key", sKeyIn, "Encrypted at rest with MASTER_KEY"),
       field("Stripe Webhook Secret", sWhIn, "Endpoint: /v1/billing/webhook"),
       field("Stripe Pro Price ID", sProIn),
       field("Stripe Enterprise Price ID", sEntIn)),
-    h("div", { class: "grid2" },
+    h("div", { class: "g2" },
       field("Paddle API Key", pKeyIn, "Encrypted at rest with MASTER_KEY"),
       field("Paddle Webhook Secret", pWhIn, "Endpoint: /v1/billing/paddle-webhook"),
       field("Paddle Pro Price ID", pProIn),
       field("Paddle Enterprise Price ID", pEntIn)),
-    h("div", { class: "row" }, billBtn));
+    h("div", { class: "bar" }, billBtn));
 
   return h("div", { class: "stack-y" },
     msg,
     card("All organisations & usage",
-      { sub: `Free tier allowance: first ${billingRes.free_device_allowance ?? 5} devices free per organisation. Override any tenant's plan or device limit below.` },
+      { sub: `Free tier allowance: first ${billingRes.free_device_allowance ?? 5} devices free per organisation. Override any tenant's plan or device limit below.`, flush: true },
       table(tenantCols, tenantsRes.tenants || [], { empty: "No organisations found." })),
     diagBox,
-    card("Payment & billing providers (Cards, Apple Pay, Google Pay, SEPA — no PayPal)",
-      { sub: "Configure Stripe or Paddle directly here — all keys are AES-256-GCM encrypted at rest with MASTER_KEY and never returned to the browser." },
+    card("Payment & billing providers",
+      { sub: "Stripe (cards, Apple/Google Pay, SEPA) or Paddle (Merchant of Record — no PayPal). All keys are AES-256-GCM encrypted at rest with MASTER_KEY." },
       table(providerCols, providers, { empty: "No providers configured." }),
       billForm));
 }
