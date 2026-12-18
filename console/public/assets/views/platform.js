@@ -1,5 +1,5 @@
 // Platform Super-Admin console: manage all tenants, plan/limit overrides, consent-gated support, and payment providers.
-import { h, clear, banner, pill, card, table } from "../dom.js";
+import { h, clear, banner, pill, card, table, field } from "../dom.js";
 import { api } from "../api.js";
 
 export const title = "Platform admin";
@@ -82,6 +82,66 @@ export async function view(app) {
     { head: "Webhook Endpoint", cell: (pr) => h("code", {}, pr.webhook_path) },
   ];
 
+  // Live encrypted cloud billing setup form (saved to D1 wrapped with MASTER_KEY)
+  const activeSel = h("select", { "aria-label": "Active payment provider" },
+    [["none", "Disabled (manual plans)"], ["stripe", "Stripe (Cards, Apple/Google Pay, SEPA)"], ["paddle", "Paddle (Merchant of Record — global tax)"]]
+      .map(([v, l]) => h("option", { value: v, selected: (billingRes.active_provider || "none") === v }, l)));
+  const freeIn = h("input", { type: "number", min: 0, max: 10000, value: billingRes.free_device_allowance ?? 5, "aria-label": "Free device allowance" });
+
+  const sKeyIn = h("input", { type: "password", placeholder: p.stripe?.configured ? "Saved (leave blank to keep)" : "sk_live_... or sk_test_...", autocomplete: "off" });
+  const sWhIn = h("input", { type: "password", placeholder: p.stripe?.has_webhook ? "Saved (leave blank to keep)" : "whsec_...", autocomplete: "off" });
+  const sProIn = h("input", { type: "text", value: p.stripe?.price_pro || "", placeholder: "price_..." });
+  const sEntIn = h("input", { type: "text", value: p.stripe?.price_enterprise || "", placeholder: "price_..." });
+
+  const pKeyIn = h("input", { type: "password", placeholder: p.paddle?.configured ? "Saved (leave blank to keep)" : "Paddle API key", autocomplete: "off" });
+  const pWhIn = h("input", { type: "password", placeholder: p.paddle?.has_webhook ? "Saved (leave blank to keep)" : "pdl_ntfset_...", autocomplete: "off" });
+  const pProIn = h("input", { type: "text", value: p.paddle?.price_pro || "", placeholder: "pri_..." });
+  const pEntIn = h("input", { type: "text", value: p.paddle?.price_enterprise || "", placeholder: "pri_..." });
+
+  const billBtn = h("button", { type: "submit", class: "primary" }, "Save billing configuration");
+  const billForm = h("form", {
+    class: "stack-y",
+    onsubmit: async (e) => {
+      e.preventDefault();
+      billBtn.disabled = true;
+      clear(msg);
+      try {
+        await api("PUT", "/v1/platform/billing-config", {
+          active_provider: activeSel.value,
+          free_device_allowance: Number(freeIn.value),
+          stripe_secret_key: sKeyIn.value.trim() || undefined,
+          stripe_webhook_secret: sWhIn.value.trim() || undefined,
+          stripe_price_pro: sProIn.value.trim() || undefined,
+          stripe_price_enterprise: sEntIn.value.trim() || undefined,
+          paddle_api_key: pKeyIn.value.trim() || undefined,
+          paddle_webhook_secret: pWhIn.value.trim() || undefined,
+          paddle_price_pro: pProIn.value.trim() || undefined,
+          paddle_price_enterprise: pEntIn.value.trim() || undefined,
+        });
+        clear(msg, banner("Billing configuration encrypted and saved.", "ok"));
+        app.refresh();
+      } catch (err) {
+        clear(msg, banner(err.message || "Could not save billing configuration.", "bad"));
+      } finally {
+        billBtn.disabled = false;
+      }
+    },
+  },
+    h("div", { class: "grid2" },
+      field("Active payment provider", activeSel),
+      field("Free device allowance (per organisation)", freeIn)),
+    h("div", { class: "grid2" },
+      field("Stripe Secret Key", sKeyIn, "Encrypted at rest with MASTER_KEY"),
+      field("Stripe Webhook Secret", sWhIn, "Endpoint: /v1/billing/webhook"),
+      field("Stripe Pro Price ID", sProIn),
+      field("Stripe Enterprise Price ID", sEntIn)),
+    h("div", { class: "grid2" },
+      field("Paddle API Key", pKeyIn, "Encrypted at rest with MASTER_KEY"),
+      field("Paddle Webhook Secret", pWhIn, "Endpoint: /v1/billing/paddle-webhook"),
+      field("Paddle Pro Price ID", pProIn),
+      field("Paddle Enterprise Price ID", pEntIn)),
+    h("div", { class: "row" }, billBtn));
+
   return h("div", { class: "stack-y" },
     msg,
     card("All organisations & usage",
@@ -89,17 +149,7 @@ export async function view(app) {
       table(tenantCols, tenantsRes.tenants || [], { empty: "No organisations found." })),
     diagBox,
     card("Payment & billing providers (Cards, Apple Pay, Google Pay, SEPA — no PayPal)",
-      { sub: "Connect Stripe (direct card processing) or Paddle (Merchant of Record — handles global VAT/sales tax automatically). Set secrets via wrangler secret put and redeploy." },
+      { sub: "Configure Stripe or Paddle directly here — all keys are AES-256-GCM encrypted at rest with MASTER_KEY and never returned to the browser." },
       table(providerCols, providers, { empty: "No providers configured." }),
-      h("pre", { class: "code" },
-        "# Stripe (direct cards + SEPA + Apple/Google Pay):\n" +
-        "wrangler secret put STRIPE_SECRET_KEY\n" +
-        "wrangler secret put STRIPE_WEBHOOK_SECRET\n" +
-        "wrangler secret put STRIPE_PRICE_PRO\n" +
-        "wrangler secret put STRIPE_PRICE_ENTERPRISE\n\n" +
-        "# Or Paddle (Merchant of Record — global tax handled automatically):\n" +
-        "wrangler secret put PADDLE_API_KEY\n" +
-        "wrangler secret put PADDLE_WEBHOOK_SECRET\n" +
-        "wrangler secret put PADDLE_PRICE_PRO\n" +
-        "wrangler secret put PADDLE_PRICE_ENTERPRISE")));
+      billForm));
 }
