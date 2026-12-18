@@ -15,7 +15,7 @@ export const NAV = [
   ["diagnostics", "Diagnostics", () => import("./views/diagnostics.js")],
   ["compliance", "Compliance", () => import("./views/compliance.js")],
   ["support", "Remote support", () => import("./views/support.js")],
-  ["platform", "Platform admin", () => import("./views/platform.js?v=4")],
+  ["platform", "Platform admin", () => import("./views/platform.js?v=5")],
 ];
 /** Navigation categories, in rail order. Every NAV id appears exactly once. */
 export const GROUPS = [
@@ -133,7 +133,7 @@ function signin(login, note) {
     h("section", { class: "auth-panel" },
       h("div", { class: "auth-card" },
         h("div", { class: "auth-head" }, realm ? h("span", { class: "realm" }, icon(dir ? "org" : "link"), realm) : null,
-          h("h2", {}, invMatch ? "Accept invitation" : "Sign in"), h("p", { class: "muted" }, invMatch ? "Join your organisation's Obuntu Enterprise Center." : "Use your organisation account or create a new company workspace.")),
+          h("h2", {}, invMatch ? "Accept invitation" : "Sign in"), h("p", { class: "muted" }, invMatch ? "Join your organisation's Obuntu Enterprise Center." : (login.signup ? "Use your organisation account or create a new company workspace." : "Sign in with your organisation account. Public sign-up is coming soon — new workspaces are invite-link only."))),
         note ? banner(note, "bad") : null,
         modeTabs,
         body),
