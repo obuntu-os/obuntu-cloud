@@ -9,7 +9,7 @@ import { checkHeldRollouts } from "./rollout.ts";
 import { createArchive, pruneExpiredArchives } from "./archive.ts";
 import { pruneStaleState } from "./maintenance.ts";
 import { handleScim } from "./scim.ts";
-import { handleStripeWebhook } from "./billing.ts";
+import { handlePaddleWebhook, handleStripeWebhook } from "./billing.ts";
 import { getPlatformBillingConfig, getPlatformSupportDiagnostics, listPlatformTenants, patchPlatformTenant, putPlatformBillingConfig } from "./platform.ts";
 import { processQueueBatch, type QueueJob } from "./webhooks.ts";
 
@@ -31,6 +31,7 @@ add("GET", "/v1/tenant/plan", admin.getPlan);
 add("PATCH", "/v1/tenant/plan", admin.patchPlan);
 add("POST", "/v1/billing/checkout", admin.createBillingCheckout);
 add("POST", "/v1/billing/webhook", handleStripeWebhook);
+add("POST", "/v1/billing/paddle-webhook", handlePaddleWebhook);
 add("GET", "/v1/tenant/gdpr/export", admin.gdprExport);
 add("DELETE", "/v1/tenant/gdpr/erase", admin.gdprErase);
 add("POST", "/v1/tenant/backup", admin.pqBackup);
