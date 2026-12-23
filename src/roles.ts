@@ -14,7 +14,8 @@ export type Cap =
   | "tenant.read" | "devices.read" | "compliance.read" | "compliance.archive" | "audit.read" | "policy.read" | "admins.read"
   | "webhooks.read" | "webhooks.manage"
   | "joincode.create" | "device.lock" | "device.wipe_request" | "device.update" | "device.revoke"
-  | "policy.publish" | "rings.set" | "admins.manage" | "tenant.manage";
+  | "policy.publish" | "rings.set" | "admins.manage" | "tenant.manage"
+  | "deploy.read" | "deploy.operate" | "deploy.manage";
 
 const ALL: Role[] = ["owner", "admin", "helpdesk", "auditor"];
 const OA: Role[] = ["owner", "admin"];
@@ -26,6 +27,8 @@ export const CAPS: Record<Cap, Role[]> = {
   "joincode.create": ["owner", "admin", "helpdesk"], "device.lock": ["owner", "admin", "helpdesk"],
   "device.wipe_request": OA, "device.update": OA, "device.revoke": OA,
   "policy.publish": OA, "rings.set": OA, "admins.manage": ["owner"], "tenant.manage": ["owner"],
+  // apps on servers: look; deploy, restart and read logs; add, change, remove and see secrets
+  "deploy.read": ALL, "deploy.operate": ["owner", "admin", "helpdesk"], "deploy.manage": OA,
 };
 
 /** "viewer" is the pre-roles name for read-only: it is an auditor. */

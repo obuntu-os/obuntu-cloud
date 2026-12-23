@@ -1,6 +1,7 @@
 // GDPR Compliance (Art. 15/20 Export, Art. 17 Erasure with crypto-shredding, Art. 32 Consent-Gated Support)
 // and Pure Post-Quantum Encrypted Backups (ML-KEM-768 + AES-256-GCM + ML-DSA-65 signature).
 import { sha256hex, utf8 } from "./crypto.ts";
+import { DEPLOY_TABLES } from "./deploy.ts";
 import { ensureTenantPqKey, PQ_ENC_ALG, PQ_SIG_ALG, pqEncrypt, pqKemKeygen, pqSign } from "./pq.ts";
 import { tenantDbById } from "./tenancy.ts";
 import { HttpError, type Ctx } from "./types.ts";
@@ -9,7 +10,7 @@ import { audit, iso } from "./util.ts";
 export async function exportTenantData(ctx: Ctx, tenantId: string, actorLabel: string) {
   const { db, tenant } = await tenantDbById(ctx, tenantId);
   const pq = await ensureTenantPqKey(ctx, tenantId);
-  const [admins, devices, policies, archives, webhooks, invites, usage, auditRows] = await Promise.all([
+  const [admins, devices, policies, archives, webhooks, invites, usage, auditRows, servers, apps] = await Promise.all([
     ctx.env.DB.prepare("SELECT id, issuer, email, role, created_at FROM admins WHERE tenant_id=?").bind(tenantId).all(),
     db.prepare("SELECT id, hostname, ring, groups, status, key_type, identity_mode, directory_realm, enrolled_at, last_seen FROM devices WHERE tenant_id=?").bind(tenantId).all(),
     db.prepare("SELECT serial, targets, created_at, expires_at, created_by FROM policies WHERE tenant_id=? ORDER BY serial DESC").bind(tenantId).all(),
@@ -18,6 +19,8 @@ export async function exportTenantData(ctx: Ctx, tenantId: string, actorLabel: s
     ctx.env.DB.prepare("SELECT id, email, role, created_at, expires_at, accepted_at FROM invites WHERE tenant_id=?").bind(tenantId).all(),
     ctx.env.DB.prepare("SELECT month, checkins, webhook_deliveries, archive_bytes FROM tenant_usage WHERE tenant_id=?").bind(tenantId).all(),
     db.prepare("SELECT at, actor, action, detail FROM audit WHERE tenant_id=? ORDER BY at DESC LIMIT 1000").bind(tenantId).all(),
+    db.prepare("SELECT id, name, domain, facts, created_by, created_at, last_seen FROM deploy_servers WHERE tenant_id=?").bind(tenantId).all(),
+    db.prepare("SELECT id, kind, name, slug, config, state, created_at, deployed_at FROM deploy_resources WHERE tenant_id=?").bind(tenantId).all(),
   ]);
   const payload = {
     schema: "obuntu-gdpr-export/1",
@@ -31,6 +34,8 @@ export async function exportTenantData(ctx: Ctx, tenantId: string, actorLabel: s
     invites: invites.results,
     usage: usage.results,
     audit: auditRows.results,
+    servers: servers.results,
+    apps: apps.results,
   };
   const body = JSON.stringify(payload, null, 2);
   const sig = pqSign(pq.privBytes, utf8(body));
@@ -95,7 +100,7 @@ export async function eraseTenantData(ctx: Ctx, tenantId: string, actorLabel: st
   await ctx.env.DB.prepare("UPDATE tenants SET signing_priv=NULL, pq_priv=NULL WHERE id=?").bind(tenantId).run();
   await db.prepare("DELETE FROM device_actions WHERE device_id IN (SELECT id FROM devices WHERE tenant_id=?)").bind(tenantId).run();
   await db.prepare("DELETE FROM nonces WHERE device_id IN (SELECT id FROM devices WHERE tenant_id=?)").bind(tenantId).run();
-  for (const t of ["devices", "policies", "evidence_archives", "audit"]) {
+  for (const t of ["devices", "policies", "evidence_archives", "audit", ...DEPLOY_TABLES]) {
     await db.prepare(`DELETE FROM ${t} WHERE tenant_id=?`).bind(tenantId).run();
   }
   await ctx.env.DB.prepare("DELETE FROM scim_group_members WHERE group_id IN (SELECT id FROM scim_groups WHERE tenant_id=?)").bind(tenantId).run();
