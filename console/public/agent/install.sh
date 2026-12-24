@@ -40,7 +40,7 @@ done
 say "Installing Podman and git"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get -qq update
-apt-get -qq install -y --no-install-recommends podman git aardvark-dns netavark nftables passt uidmap slirp4netns curl ca-certificates python3 dbus-user-session >/dev/null
+apt-get -qq install -y --no-install-recommends podman git aardvark-dns netavark nftables passt uidmap slirp4netns curl ca-certificates python3 python3-yaml dbus-user-session >/dev/null
 
 say "Making a separate user for your apps"
 install -d -m 0755 "$lib"

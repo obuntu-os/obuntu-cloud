@@ -7,7 +7,7 @@
 import { b64, fromUtf8, randomBytes, randomId, sha256hex, timingSafeEqual, unwrapKey, utf8, hex, wrapKey } from "./crypto.ts";
 import { adminAuth } from "./admin.ts";
 import { checkRateLimit } from "./guard.ts";
-import { require_, type Cap } from "./roles.ts";
+import { can, require_, type Cap } from "./roles.ts";
 import { tenantDbById } from "./tenancy.ts";
 import { ENGINES, TEMPLATES, type CatalogContainer } from "./deploy-catalog.ts";
 import { HttpError, type Ctx, type D1Like } from "./types.ts";
@@ -25,6 +25,7 @@ export interface Config {
   source?: { type: "git"; url: string; branch: string; dir: string } | { type: "image"; image: string };
   build?: { type: "auto" | "dockerfile" | "static"; dockerfile?: string; publish_dir?: string; build_command?: string; start_command?: string };
   template?: string; version?: string;
+  compose?: string; main?: string;            // a Compose file (template "compose") and which of its parts is the website
   port?: number; domains: string[]; health_path?: string; memory_mb?: number;
   volumes?: { name: string; path: string }[];
   autodeploy?: boolean; backup?: { every_hours: number; keep: number };
@@ -63,7 +64,7 @@ const seal = async (ctx: Ctx, v: unknown, aad: string) => wrapKey(ctx.env.MASTER
 const unseal = async <T>(ctx: Ctx, s: string, aad: string) => JSON.parse(fromUtf8(await unwrapKey(ctx.env.MASTER_KEY, s, `deploy:${aad}`))) as T;
 
 // ---- who is asking ----
-interface Admin { db: D1Like; tid: string; who: string }
+interface Admin { db: D1Like; tid: string; who: string; manage: boolean }
 async function admin(ctx: Ctx, req: Request, cap: Cap): Promise<Admin> {
   const { actor, memberships } = await adminAuth(ctx, req);
   if (!memberships.length) throw new HttpError(403, "not_an_admin");
@@ -71,7 +72,7 @@ async function admin(ctx: Ctx, req: Request, cap: Cap): Promise<Admin> {
   const m = want ? memberships.find((x) => x.tenant_id === want) : memberships.length === 1 ? memberships[0] : undefined;
   if (!m) throw new HttpError(want ? 403 : 400, want ? "not_an_admin" : "tenant_required", "send X-Obuntu-Tenant: <tenant id>");
   require_(m.role, cap);
-  return { db: (await tenantDbById(ctx, m.tenant_id)).db, tid: m.tenant_id, who: actor.email || actor.sub };
+  return { db: (await tenantDbById(ctx, m.tenant_id)).db, tid: m.tenant_id, who: actor.email || actor.sub, manage: can(m.role, "deploy.manage") };
 }
 async function one<T>(a: { db: D1Like; tid: string }, table: string, id: unknown, what: string): Promise<T> {
   const r = typeof id === "string" && HEXID.test(id) ? await a.db.prepare(`SELECT * FROM ${table} WHERE id=? AND tenant_id=?`).bind(id, a.tid).first<T>() : null;
@@ -124,7 +125,16 @@ export function parseConfig(kind: Kind, b: Record<string, any>, cur?: Config): C
     return c;
   }
   if (kind === "service") {
-    if (!cur) { if (!TEMPLATES.some((x) => x.id === b.template)) throw bad("Choose an app"); c.template = b.template; }
+    if (!cur) { if (b.template !== "compose" && !TEMPLATES.some((x) => x.id === b.template)) throw bad("Choose an app"); c.template = b.template; }
+    if (c.template === "compose") {
+      if (b.compose !== undefined || !cur) {
+        if (typeof b.compose !== "string" || !/^\s*services\s*:/m.test(b.compose)) throw bad('Paste a Compose file: it has a line that says "services:"');
+        if (b.compose.length > 100_000 || b.compose.includes("\u0000")) throw bad("That Compose file is too big");
+        c.compose = b.compose;
+      }
+      if (b.main !== undefined) { if (b.main && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(b.main)) throw bad("That is not the name of a part in the file"); c.main = b.main || undefined; }
+      if (b.port !== undefined) c.port = b.port ? int(b.port, "Port", 1, 65535) : undefined;
+    }
     return c;
   }
   if (b.source !== undefined || !cur) {
@@ -177,7 +187,7 @@ function parseVars(list: unknown, cur: Record<string, Var> = {}): Record<string,
 
 // ---- what the server must run ----
 export interface SpecContainer { name: string; main: boolean; image?: string; build?: Record<string, unknown>; port?: number; env: Record<string, string>; volumes: { name: string; path: string }[]; command?: string[]; memory_mb?: number; health_path?: string }
-export interface Spec { v: 1; id: string; slug: string; kind: Kind; network: string; engine?: string; containers: SpecContainer[]; routes: { host: string; https: boolean }[]; git?: { url: string; branch: string; dir: string; token?: string }; backup_keep?: number }
+export interface Spec { v: 1; id: string; slug: string; kind: Kind; network: string; engine?: string; containers: SpecContainer[]; compose?: { text: string; main?: string; port?: number; vars: Record<string, string> }; routes: { host: string; https: boolean }[]; git?: { url: string; branch: string; dir: string; token?: string }; backup_keep?: number }
 
 function dbUrl(slug: string, c: Config, vars: Record<string, Var>): string {
   const e = ENGINES.find((x) => x.id === c.template)!;
@@ -214,6 +224,7 @@ async function specOf(ctx: Ctx, db: D1Like, r: Resource): Promise<Spec> {
     const e = ENGINES.find((x) => x.id === c.template)!;
     return { ...base, engine: e.id, containers: [{ name: "db", main: true, image: e.versions.find((v) => v.id === c.version)?.image ?? e.image, port: e.port, env: vars, volumes: [{ name: "data", path: e.volume }], command: e.command, memory_mb: c.memory_mb }] };
   }
+  if (r.kind === "service" && c.template === "compose") return { ...base, containers: [], compose: { text: c.compose!, main: c.main, port: c.port, vars } };   // the server reads the file
   if (r.kind === "service") {
     const t = TEMPLATES.find((x) => x.id === c.template)!;
     const tpl = (v: string) => v.replace(/\{host\}/g, r.slug).replace(/\{([A-Z_]+)\}/g, (_m, k) => vars[k] ?? "");
@@ -248,7 +259,8 @@ const jobOut = (j: Job) => ({ id: j.id, resource_id: j.resource_id, kind: j.kind
 const serverOut = (s: Server, now: number) => ({ id: s.id, name: s.name, domain: s.domain, https: !!s.https, facts: parseJsonCol(s.facts, {}), created_at: iso(s.created_at),
   last_seen: s.last_seen ? iso(s.last_seen) : null, joined: !!s.token_hash, online: !!s.token_hash && !!s.last_seen && now - s.last_seen < ONLINE_MS });
 function resourceOut(r: Resource, s: Server | undefined) {
-  const c = parseJsonCol<Config>(r.config, { domains: [] });
+  const { compose: _compose, ...c } = parseJsonCol<Config>(r.config, { domains: [] });      // may hold passwords: see getResource
+  void _compose;
   return { id: r.id, project_id: r.project_id, env_id: r.env_id, server_id: r.server_id, kind: r.kind, name: r.name, slug: r.slug, config: c, state: r.state, state_note: r.state_note,
     stats: parseJsonCol(r.stats, {}), urls: s ? c.domains.map((d) => urlOf(s, d)) : [], created_at: iso(r.created_at), deployed_at: r.deployed_at ? iso(r.deployed_at) : null };
 }
@@ -374,7 +386,7 @@ export async function createResource(ctx: Ctx, req: Request): Promise<Response> 
   }
   const p: Private = { vars: b.vars ? parseVars(b.vars) : {} };
   if (typeof b.git_token === "string" && b.git_token) { if (!/^[\x21-\x7e]{4,400}$/.test(b.git_token)) throw bad("That access token is not valid"); p.git_token = b.git_token; }
-  const defaults = kind === "database" ? ENGINES.find((e) => e.id === c.template)!.env : kind === "service" ? TEMPLATES.find((t) => t.id === c.template)!.vars ?? {} : {};
+  const defaults = kind === "database" ? ENGINES.find((e) => e.id === c.template)!.env : kind === "service" ? TEMPLATES.find((t) => t.id === c.template)?.vars ?? {} : {};
   for (const [k, v] of Object.entries(defaults)) if (!p.vars[k]) p.vars[k] = v === "{{secret}}" ? { v: secret(), secret: true } : { v };
   if (kind === "database") c.backup ??= { every_hours: 24, keep: 7 };
   if (kind === "app") c.autodeploy ??= c.source?.type === "git";
@@ -401,7 +413,7 @@ export async function getResource(ctx: Ctx, req: Request, id: string): Promise<R
   const s = await one<Server>(a, "deploy_servers", r.server_id, "server"), p = await unseal<Private>(ctx, r.vars_enc, r.id);
   const { results: jobs } = await a.db.prepare("SELECT * FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind<>'logs' ORDER BY created_at DESC LIMIT 40").bind(id, a.tid).all<Job>();
   return json({ ...resourceOut(r, s), server: serverOut(s, ctx.now), vars: Object.entries(p.vars).map(([name, x]) => ({ name, value: x.secret ? null : x.v, secret: !!x.secret, build: !!x.build })),
-    has_git_token: !!p.git_token, hook_path: `/v1/hooks/${a.tid}/${r.id}`, jobs: jobs.map(jobOut) });
+    has_git_token: !!p.git_token, compose: a.manage ? parseJsonCol<Config>(r.config, { domains: [] }).compose ?? null : null, hook_path: `/v1/hooks/${a.tid}/${r.id}`, jobs: jobs.map(jobOut) });
 }
 export async function patchResource(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await admin(ctx, req, "deploy.manage"), r = await one<Resource>(a, "deploy_resources", id, "app"), b = (await readJson(req, 64 * 1024)) as Record<string, any>;
@@ -457,7 +469,8 @@ export async function action(ctx: Ctx, req: Request, id: string): Promise<Respon
     const j = await one<Job>(a, "deploy_jobs", b.job, "deployment"), res = parseJsonCol<{ image?: string; commit?: string }>(j.result, {});
     if (j.resource_id !== id || j.kind !== "deploy" || j.state !== "done" || !res.image) throw bad("That version can't be brought back");
     spec = (await unseal<{ spec: Spec }>(ctx, j.spec_enc, j.id)).spec;
-    const m = spec.containers.find((x) => x.main)!;
+    const m = spec.containers.find((x) => x.main);
+    if (!m) throw bad("A Compose app can't go back by itself: put the earlier file back in Settings and deploy");
     m.image = res.image; delete m.build; delete spec.git;
     spec.routes = (await specOf(ctx, a.db, r)).routes;                           // the old version, at today's web addresses
     kind = "deploy"; cause = `Back to the version of ${iso(j.created_at).slice(0, 16).replace("T", " ")}`; extra = { commit: res.commit };

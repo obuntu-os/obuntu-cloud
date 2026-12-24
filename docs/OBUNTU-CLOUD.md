@@ -48,6 +48,12 @@ compliance evidence, and remote support).
 7. **Web addresses:** a new server gets `NAME.<its-ip>.sslip.io` over plain HTTP, so an app works at once. Set your own domain on the server page
    for HTTPS (Let's Encrypt through Caddy).
 
+8. **Compose files** are read on the server, the way Compose reads them. Used: `image`, `environment`, `command`, `entrypoint`, `volumes` (named),
+   `ports` and `expose` (only to find the website; nothing is published), `depends_on` (the order), `mem_limit`. The parts reach each other by the names in the
+   file. Refused: `build`, `privileged`, `network_mode`, `cap_add`, `devices`, folders of the server itself and everything else that reaches outside.
+   Not used, without a refusal: `healthcheck`, `restart` (always on), `deploy`, `networks`, `env_file` (put those values under Variables).
+9. **Messages** (Activity › Messages): paste a webhook address of Discord, Slack or ntfy. That address is a secret, so it is not shown again.
+
 Who can do what: everyone sees apps and servers; help desk deploys, restarts and reads logs; owners and administrators do the rest.
 Whoever can deploy an app can run any program on that server as the user `obuntu-deploy`, so give that role with care and don't put
 two organisations that don't trust each other on one server.

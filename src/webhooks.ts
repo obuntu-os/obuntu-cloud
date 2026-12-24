@@ -103,11 +103,26 @@ function parseEvents(s: string): string[] {
 
 const isoTs = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
+/** Chat services that want a plain sentence instead of a signed event. Their address is itself the secret. */
+export function chatKind(url: string): "discord" | "slack" | "ntfy" | null {
+  let u: URL; try { u = new URL(url); } catch { return null; }
+  if (/^(ptb\.|canary\.)?discord(app)?\.com$/.test(u.hostname) && u.pathname.startsWith("/api/webhooks/")) return "discord";
+  if (u.hostname === "hooks.slack.com") return "slack";
+  if (u.hostname === "ntfy.sh" || u.hostname.startsWith("ntfy.")) return "ntfy";
+  return null;
+}
+const SAY: Record<string, string> = { "deploy.failed": "❌ {x}: the new version did not work", "deploy.backup.failed": "❌ {x}: the backup did not work", "deploy.deploy": "🚀 {x}: deploying a new version", "deploy.remove": "{x} was removed", "deploy.stop": "{x} was stopped", "deploy.start": "{x} was started", "deploy.restart": "{x} was restarted", "deploy.server.join": "🖥 {x} is connected", "webhook.ping": "✅ Messages from Obuntu Cloud arrive here" };
+export function sentence(action: string, detail: string, actor: string): string {
+  const t = SAY[action];
+  return t ? t.replace("{x}", () => detail) : `${action}: ${detail} (${actor})`;
+}
+
 function webhookView(r: WebhookRow) {
   return {
     id: r.id,
     name: r.name,
-    url: r.url,
+    url: chatKind(r.url) ? `${new URL(r.url).origin}/…` : r.url,
+    chat: chatKind(r.url),
     events: parseEvents(r.events),
     enabled: !!r.enabled,
     created_at: isoTs(Number(r.created_at)),
@@ -177,8 +192,13 @@ async function deliverOne(ctx: Ctx, db: D1Like, hook: WebhookRow, job: SiemEvent
   const sig = await signWebhookPayload(secret, tsSeconds, bodyText);
   const sender = ctx.sendWebhook ?? ((u: string, i: RequestInit) => fetch(u, i));
   let status = 0;
+  const chat = chatKind(hook.url);
   try {
-    const res = await sender(hook.url, {
+    const line = sentence(job.action, job.detail, job.actor), link = ctx.env.PUBLIC_URL ?? "";
+    const res = chat ? await sender(hook.url, chat === "ntfy"
+      ? { method: "POST", headers: { "content-type": "text/plain; charset=utf-8", title: "Obuntu Cloud", ...(link ? { click: link } : {}) }, body: line }
+      : { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body: JSON.stringify(chat === "discord" ? { content: `${line}${link ? `\n<${link}>` : ""}`.slice(0, 1900), allowed_mentions: { parse: [] } } : { text: `${line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}${link ? `\n${link}` : ""}` }) })
+    : await sender(hook.url, {
       method: "POST",
       headers: {
         "content-type": "application/json; charset=utf-8",

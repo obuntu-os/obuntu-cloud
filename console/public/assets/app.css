@@ -625,3 +625,4 @@ a.rowlink:hover,button.rowlink:hover{background:var(--surface-2)}
 .tabs2{scrollbar-width:none}
 @media (max-width:900px){.shell{grid-template-columns:minmax(0,1fr)}.rowlink{gap:12px;padding-inline:6px}.jump span{display:inline}}
 .show-pw{display:flex;gap:8px;align-items:center;font-size:14.5px;color:var(--ink-2)}
+textarea{height:auto;width:100%}
