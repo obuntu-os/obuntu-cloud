@@ -84,6 +84,9 @@ add("GET", "/v1/audit", admin.auditLog);
 
 add("GET", "/v1/deploy", deploy.overview);
 add("GET", "/v1/deploy/catalog", deploy.catalog);
+add("GET", "/v1/deploy/backup-storage", deploy.getBackupStorage);
+add("PUT", "/v1/deploy/backup-storage", deploy.putBackupStorage);
+add("DELETE", "/v1/deploy/backup-storage", deploy.deleteBackupStorage);
 add("POST", "/v1/deploy/servers", deploy.createServer);
 add("POST", "/v1/deploy/servers/:id/code", deploy.serverCode);
 add("PATCH", "/v1/deploy/servers/:id", deploy.patchServer);

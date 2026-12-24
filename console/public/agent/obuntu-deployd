@@ -8,10 +8,10 @@ State: $OBUNTU_DEPLOYD_STATE (default /var/lib/obuntu-deployd).
     obuntu-deployd join --url https://cloud.example.com --code obj_...
     obuntu-deployd run
 """
-import argparse, json, os, pathlib, platform, random, re, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, datetime, hashlib, hmac, json, os, pathlib, platform, random, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "1.0"
+VERSION = "1.1"
 STATE = pathlib.Path(os.environ.get("OBUNTU_DEPLOYD_STATE", "/var/lib/obuntu-deployd"))
 CONFIG, DATA = STATE / "config.json", STATE / "state.json"
 PROXY = os.environ.get("OBUNTU_DEPLOYD_PROXY", "obuntu-proxy")
@@ -77,6 +77,90 @@ def check_url(url, allow_http):
     if u.scheme == "https" or (u.scheme == "http" and (allow_http or u.hostname in ("127.0.0.1", "localhost", "::1"))):
         return url
     sys.exit("The address must start with https://. The token would otherwise travel unprotected.")
+
+
+# ---------- off-site S3-compatible backups (AWS Signature Version 4, stdlib only) ----------
+def s3_check_endpoint(endpoint):
+    u = urllib.parse.urlsplit(str(endpoint or "").strip())
+    host = (u.hostname or "").lower()
+    if not host or host in ("169.254.169.254", "metadata.google.internal", "fd00:ec2::254"):
+        raise Failed("That backup storage address is not allowed.")
+    lan = host in ("127.0.0.1", "localhost", "::1") or host.startswith(("10.", "192.168.")) or bool(re.match(r"^172\.(1[6-9]|2\d|3[01])\.", host))
+    if u.scheme != "https" and not (u.scheme == "http" and lan):
+        raise Failed("Backup storage must use https:// (plain http:// is only allowed on a local network).")
+    return f"{u.scheme}://{u.netloc}{u.path}".rstrip("/")
+
+
+def s3_sign(method, endpoint, bucket, key, region, access_key, secret_key, payload_hash, now=None):
+    base = s3_check_endpoint(endpoint)
+    u = urllib.parse.urlsplit(base)
+    base_path = u.path.rstrip("/")
+    rel = "/" + "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in [bucket, *key.lstrip("/").split("/")] if seg)
+    canon_uri = (base_path + rel) if base_path else rel
+    url = f"{u.scheme}://{u.netloc}{canon_uri}"
+    dt = now or datetime.datetime.now(datetime.timezone.utc)
+    amz_date, date_stamp = dt.strftime("%Y%m%dT%H%M%SZ"), dt.strftime("%Y%m%d")
+    host = u.netloc
+    canon_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canon_req = f"{method}\n{canon_uri}\n\n{canon_headers}\n{signed_headers}\n{payload_hash}"
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canon_req.encode()).hexdigest()}"
+    sign = lambda k, m: hmac.new(k, m.encode(), hashlib.sha256).digest()
+    k_sign = sign(sign(sign(sign(("AWS4" + secret_key).encode(), date_stamp), region), "s3"), "aws4_request")
+    sig = hmac.new(k_sign, sts.encode(), hashlib.sha256).hexdigest()
+    headers = {
+        "Host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
+        "User-Agent": f"obuntu-deployd/{VERSION}",
+    }
+    return url, headers
+
+
+def s3_put_file(remote, key, path):
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+            size += len(chunk)
+    url, headers = s3_sign("PUT", remote["endpoint"], remote["bucket"], key, remote.get("region") or "auto", remote["access_key"], remote["secret_key"], h.hexdigest())
+    headers["Content-Length"] = str(size)
+    headers["Content-Type"] = "application/octet-stream"
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        with open(path, "rb") as f:
+            req = urllib.request.Request(url, data=f, headers=headers, method="PUT")
+            with opener.open(req, timeout=3600) as resp:
+                resp.read()
+    except urllib.error.HTTPError as e:
+        raise Failed(f"Off-site backup upload was refused (HTTP {e.code}). Check the bucket name and keys.")
+    except OSError as e:
+        raise Failed(f"Could not reach off-site backup storage: {e}")
+
+
+def s3_get_file(remote, key, dest):
+    empty_hash = hashlib.sha256(b"").hexdigest()
+    url, headers = s3_sign("GET", remote["endpoint"], remote["bucket"], key, remote.get("region") or "auto", remote["access_key"], remote["secret_key"], empty_hash)
+    opener = urllib.request.build_opener(NoRedirect)
+    part = dest.with_suffix(dest.suffix + ".part")
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with opener.open(req, timeout=3600) as resp:
+            with open(os.open(part, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb") as f:
+                shutil.copyfileobj(resp, f, 1024 * 1024)
+        os.replace(part, dest)
+    except urllib.error.HTTPError as e:
+        part.unlink(missing_ok=True)
+        raise Failed(f"Could not download the off-site backup (HTTP {e.code}).")
+    except OSError as e:
+        part.unlink(missing_ok=True)
+        raise Failed(f"Could not reach off-site backup storage: {e}")
+    if not dest.stat().st_size:
+        dest.unlink(missing_ok=True)
+        raise Failed("The downloaded backup was empty.")
 
 
 # ---------- facts about this server ----------
@@ -748,6 +832,75 @@ class Host:
             for line in r.stdout.splitlines():
                 log(line)
 
+    def exec(self, job, log):
+        x = self.need(job["spec"]["id"])
+        want = job.get("container")
+        if want:
+            prefix = "obx-" + x["slug"] + "-"
+            matches = [n for n in x["containers"] if n[len(prefix):-14] == want]
+            if not matches:
+                raise Failed(f'There is no container called "{want}" here.')
+            target = matches[0]
+        else:
+            target = x["main"]
+        insp = podman("inspect", "--format", "{{.State.Running}}", target, check=False, timeout=15)
+        if insp.returncode or insp.stdout.strip().lower() != "true":
+            raise Failed("This app is not running. Start it first to use the terminal.")
+        cwd = job.get("cwd") or "/"
+        command = job.get("command") or ""
+        if not command.strip():
+            raise Failed("No command was given.")
+        sentinel = f"__OBUNTU_CWD_{secrets.token_hex(8)}__:"
+        wrapper = 'cd "$1" 2>/dev/null || true; eval "$2"; rc=$?; printf "\\n%s%s\\n" "$3" "$(pwd)"; exit "$rc"'
+        p = subprocess.Popen(
+            ["podman", "exec", target, "/bin/sh", "-c", wrapper, "obuntu-term", cwd, command, sentinel],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            text=True, errors="replace", bufsize=1,
+        )
+        new_cwd = cwd
+        deadline = time.monotonic() + 60.0
+        try:
+            assert p.stdout is not None
+            fd = p.stdout.fileno()
+            buf = ""
+            while True:
+                if log.cancelled:
+                    p.kill()
+                    raise Cancelled()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    p.kill()
+                    raise Failed("The command took longer than 60 seconds and was stopped.")
+                ready, _, _ = select.select([fd], [], [], min(0.25, left))
+                if ready:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk.decode(errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith(sentinel):
+                            cand = line[len(sentinel):].strip()
+                            if cand.startswith("/"):
+                                new_cwd = cand
+                        else:
+                            log(line.rstrip("\r"))
+                elif p.poll() is not None:
+                    break
+            if buf:
+                if buf.startswith(sentinel):
+                    cand = buf[len(sentinel):].strip()
+                    if cand.startswith("/"):
+                        new_cwd = cand
+                else:
+                    log(buf.rstrip("\r\n"))
+            rc = p.wait(timeout=5)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        return {"exit_code": rc, "cwd": new_cwd}
+
     # ----- backups -----
     DUMP = {"postgres": ["sh", "-c", 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"'],
             "mariadb": ["sh", "-c", 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -uroot --single-transaction --routines --triggers --databases "$MARIADB_DATABASE"'],
@@ -804,8 +957,18 @@ class Host:
         for pattern, keep in (("2*", int(spec.get("backup_keep", 7))), ("before-restore-*", 2)):
             for old in sorted(path.parent.glob(pattern), reverse=True)[keep:]:
                 old.unlink()
-        log(f"Backup ready: {path.stat().st_size / 1e6:.1f} MB")
-        return {"file": path.name, "size": path.stat().st_size}
+        size = path.stat().st_size
+        log(f"Backup ready: {size / 1e6:.1f} MB")
+        out = {"file": path.name, "size": size}
+        remote = job.get("remote")
+        if remote:
+            key = "/".join(x for x in (str(remote.get("prefix") or "").strip("/"), spec["id"], path.name) if x)
+            log("Copying backup off-site…")
+            s3_put_file(remote, key, path)
+            log(f"Copied off-site to {remote['bucket']}/{key}")
+            out["remote_key"] = key
+            out["remote_bucket"] = remote["bucket"]
+        return out
 
     def restore(self, job, log):
         spec, rid = job["spec"], job["spec"]["id"]
@@ -813,20 +976,34 @@ class Host:
         if not re.fullmatch(r"[0-9A-Za-z.-]+", job["file"]):
             raise Failed("That is not a backup.")
         path = STATE / "backups" / rid / job["file"]
+        fetched = None
         if not path.is_file():
-            raise Failed("That backup is no longer on the server.")
-        log("First making a copy of how it is now")
-        now = self.dump(spec, time.strftime("before-restore-%Y%m%d-%H%M%S", time.gmtime()), log)
-        log(f"Kept as {now.name}")
-        cmd = self.LOAD.get(spec.get("engine"))
-        if cmd:
-            with open(path, "rb") as f:
-                r = subprocess.run(["podman", "exec", "-i", x["main"], *cmd], stdin=f, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=6 * 3600)
-            if r.returncode:
-                raise Failed("The database refused the backup: " + r.stderr.decode(errors="replace").strip()[-300:])
-        else:
-            self.fill_volumes(spec, path)
-        log("Restored")
+            remote, rkey = job.get("remote"), job.get("remote_key")
+            if remote and rkey:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fetched = path.parent / f".remote-{job['id'][:8]}-{job['file']}"
+                log("Fetching backup from off-site storage…")
+                s3_get_file(remote, rkey, fetched)
+                log("Fetched backup from off-site storage")
+                path = fetched
+            else:
+                raise Failed("That backup is no longer on the server.")
+        try:
+            log("First making a copy of how it is now")
+            now = self.dump(spec, time.strftime("before-restore-%Y%m%d-%H%M%S", time.gmtime()), log)
+            log(f"Kept as {now.name}")
+            cmd = self.LOAD.get(spec.get("engine"))
+            if cmd:
+                with open(path, "rb") as f:
+                    r = subprocess.run(["podman", "exec", "-i", x["main"], *cmd], stdin=f, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=6 * 3600)
+                if r.returncode:
+                    raise Failed("The database refused the backup: " + r.stderr.decode(errors="replace").strip()[-300:])
+            else:
+                self.fill_volumes(spec, path)
+            log("Restored")
+        finally:
+            if fetched is not None:
+                fetched.unlink(missing_ok=True)
 
     def fill_volumes(self, spec, path):
         """Replace the contents of every storage folder with those in the backup, keeping the containers."""
@@ -901,7 +1078,9 @@ class Host:
             up = [c and c["State"] == "running" for c in cs]
             state = "running" if all(up) else "stopped" if x["desired"] == "stopped" else "failed"
             note = "" if state != "failed" else "It keeps stopping. Look at the logs." if any(cs) else "Its container is gone. Deploy it again."
-            out.append({"id": rid, "state": state, "note": note, "cpu_pct": round(sum(self.stats.get(n, (0, 0))[0] for n in x["containers"]), 1), "mem": sum(self.stats.get(n, (0, 0))[1] for n in x["containers"])})
+            prefix = "obx-" + x["slug"] + "-"
+            short = [n[len(prefix):-14] for n in x["containers"] if n.startswith(prefix) and len(n) > len(prefix) + 14]
+            out.append({"id": rid, "state": state, "note": note, "cpu_pct": round(sum(self.stats.get(n, (0, 0))[0] for n in x["containers"]), 1), "mem": sum(self.stats.get(n, (0, 0))[1] for n in x["containers"]), "containers": short})
         self.seen, self.seen_at = out, now
         return out
 
@@ -928,9 +1107,9 @@ class Host:
                 before, spec = self.data.get(rid), job["spec"]
                 if spec.get("compose"):
                     spec["own_network"] = f"obx-c-{rid[:12]}"
-                    spec["containers"] = from_compose(spec["compose"], log) if job["kind"] not in ("remove", "logs", "stop") else []
+                    spec["containers"] = from_compose(spec["compose"], log) if job["kind"] not in ("remove", "logs", "stop", "exec") else []
                 result = getattr(self, job["kind"])(job, log) or {}
-            if job["kind"] == "logs":
+            if job["kind"] in ("logs", "exec"):
                 go()
             else:
                 with self.res_lock(rid):

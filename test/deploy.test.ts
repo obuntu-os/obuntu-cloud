@@ -166,3 +166,94 @@ test("deploy: a Compose file goes to the server as it is, and only managers can 
   await s.agent(`/jobs/${j.id}/done`, { ok: true });
   assert.equal((await s.a("POST", `/resources/${r.data.id}/actions`, { action: "rollback", job: j.id })).status, 400);
 });
+
+test("deploy: off-site S3 backup storage encrypts keys, attaches to backup/restore jobs, and respects roles", async () => {
+  const s = await setup(), help = await addAdmin(s, "help1", "helpdesk"), aud = await addAdmin(s, "aud1", "auditor");
+  assert.equal((await s.a("GET", "/backup-storage")).data.configured, false);
+  // rejects bad endpoints (plain http public, cloud metadata, creds in url) and bad bucket names
+  for (const b of [
+    { endpoint: "http://s3.amazonaws.com", bucket: "ok-bucket", access_key: "AKIA1234", secret_key: "supersecret1" },
+    { endpoint: "http://169.254.169.254", bucket: "ok-bucket", access_key: "AKIA1234", secret_key: "supersecret1" },
+    { endpoint: "https://u:p@r2.example.com", bucket: "ok-bucket", access_key: "AKIA1234", secret_key: "supersecret1" },
+    { endpoint: "https://r2.example.com", bucket: "BAD_BUCKET", access_key: "AKIA1234", secret_key: "supersecret1" },
+  ]) assert.equal((await s.a("PUT", "/backup-storage", b)).status, 400, JSON.stringify(b));
+  assert.equal((await s.a("PUT", "/backup-storage", { endpoint: "https://r2.example.com", bucket: "obuntu-bk", access_key: "AKIA1234", secret_key: "supersecret1" }, help)).status, 403);
+
+  const put = await s.a("PUT", "/backup-storage", { endpoint: "https://r2.example.com/", bucket: "obuntu-bk", region: "auto", prefix: "/prod/", access_key: "AKIA123456", secret_key: "my-very-secret-key" });
+  assert.equal(put.status, 200, JSON.stringify(put.data));
+  assert.equal(put.data.endpoint, "https://r2.example.com");
+  assert.equal(put.data.prefix, "prod");
+  assert.ok(!JSON.stringify(put.data).includes("my-very-secret-key"));
+  // secret key is encrypted at rest and never returned on GET; auditor does not see access_key either
+  const row = s.w.db.raw.prepare("SELECT * FROM deploy_backup_storage").get() as Record<string, unknown>;
+  assert.ok(!JSON.stringify(row).includes("my-very-secret-key"));
+  assert.equal((await s.a("GET", "/backup-storage", undefined, aud)).data.access_key, undefined);
+  assert.equal((await s.a("GET", "/backup-storage")).data.access_key, "AKIA123456");
+
+  // updating without secret_key keeps the stored secret
+  const upd = await s.a("PUT", "/backup-storage", { endpoint: "https://r2.example.com", bucket: "obuntu-bk", prefix: "daily", access_key: "AKIA123456" });
+  assert.equal(upd.status, 200);
+
+  const db = (await s.a("POST", "/resources", { kind: "database", env_id: s.env, server_id: s.server, name: "DB", template: "postgres" })).data;
+  const [dj] = await poll(s); await s.agent(`/jobs/${dj.id}/done`, { ok: true });
+  await s.a("POST", `/resources/${db.id}/actions`, { action: "backup" });
+  const [bj] = await poll(s);
+  assert.equal(bj.kind, "backup");
+  assert.equal(bj.remote.bucket, "obuntu-bk");
+  assert.equal(bj.remote.prefix, "daily");
+  assert.equal(bj.remote.secret_key, "my-very-secret-key");
+  assert.ok(bj.mask.includes("my-very-secret-key") && bj.mask.includes("AKIA123456"));
+  await s.agent(`/jobs/${bj.id}/done`, { ok: true, result: { file: "20261224-000000-abc.dump", size: 4096, remote_key: `daily/${db.id}/20261224-000000-abc.dump`, remote_bucket: "obuntu-bk" } });
+
+  // pause uploads, yet restore still receives remote creds + remote_key
+  await s.a("PUT", "/backup-storage", { endpoint: "https://r2.example.com", bucket: "obuntu-bk", prefix: "daily", access_key: "AKIA123456", enabled: false });
+  assert.equal((await s.a("POST", `/resources/${db.id}/actions`, { action: "restore", job: bj.id, confirm: "DB" })).status, 202);
+  const [rj] = await poll(s);
+  assert.equal(rj.kind, "restore");
+  assert.equal(rj.remote_key, `daily/${db.id}/20261224-000000-abc.dump`);
+  assert.equal(rj.remote.secret_key, "my-very-secret-key");
+  await s.agent(`/jobs/${rj.id}/done`, { ok: true });
+
+  // when paused, new backups do not get remote credentials
+  await s.a("POST", `/resources/${db.id}/actions`, { action: "backup" });
+  const [bj2] = await poll(s);
+  assert.equal(bj2.remote, undefined);
+  await s.agent(`/jobs/${bj2.id}/done`, { ok: true, result: { file: "20261224-010000-def.dump", size: 1024 } });
+
+  assert.equal((await s.a("DELETE", "/backup-storage")).status, 200);
+  assert.equal((await s.a("GET", "/backup-storage")).data.configured, false);
+});
+
+test("deploy: browser terminal (exec) is manager-only, validated, audited, and tracks cwd/exit_code", async () => {
+  const s = await setup(), help = await addAdmin(s, "help1", "helpdesk"), aud = await addAdmin(s, "aud1", "auditor");
+  const r = (await app(s)).data;
+  const [dj] = await poll(s); await s.agent(`/jobs/${dj.id}/done`, { ok: true });
+  await s.agent("/poll", { resources: [{ id: r.id, state: "running", containers: ["app", "../bad"] }] });
+  assert.deepEqual((await s.a("GET", `/resources/${r.id}`)).data.stats.containers, ["app"]);
+
+  // only owners and admins can run terminal commands
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "exec", command: "id" }, help)).status, 403);
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "exec", command: "id" }, aud)).status, 403);
+  // validation
+  for (const bad of [{ command: "" }, { command: "ls", cwd: "relative" }, { command: "ls", container: "../etc" }])
+    assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "exec", ...bad })).status, 400);
+
+  const ex = await s.a("POST", `/resources/${r.id}/actions`, { action: "exec", command: "cd /tmp && pwd", cwd: "/", container: "app" });
+  assert.equal(ex.status, 202);
+  const [ej] = await poll(s);
+  assert.equal(ej.kind, "exec");
+  assert.equal(ej.command, "cd /tmp && pwd");
+  assert.equal(ej.cwd, "/");
+  assert.equal(ej.container, "app");
+  await s.agent(`/jobs/${ej.id}/log`, { seq: 0, text: "/tmp" });
+  await s.agent(`/jobs/${ej.id}/done`, { ok: true, result: { exit_code: 0, cwd: "/tmp" } });
+
+  const done = (await s.a("GET", `/jobs/${ej.id}`)).data;
+  assert.equal(done.state, "done");
+  assert.equal(done.result.cwd, "/tmp");
+  assert.equal(done.result.exit_code, 0);
+  assert.equal(done.log[0].text, "/tmp");
+  // exec jobs stay out of the Deployments list, and are audited
+  assert.ok(!(await s.a("GET", `/resources/${r.id}`)).data.jobs.some((j: any) => j.kind === "exec"));
+  assert.ok((await s.w.api("GET", "/v1/audit", s.t.tok)).data.events.some((e: any) => e.action === "deploy.exec"));
+});

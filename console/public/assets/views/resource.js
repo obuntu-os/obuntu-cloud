@@ -9,7 +9,7 @@ export async function view(app, id, tab = "overview", jobId) {
   const over = await get(""), p = over.projects.find((x) => x.id === r.project_id), env = over.envs.find((x) => x.id === r.env_id);
   const manage = app.can("deploy.manage"), operate = app.can("deploy.operate"), base = `app/${id}`;
   const store = r.kind !== "app" || r.config.volumes?.length;
-  const tabs = [["overview", "Overview"], ["deployments", "Deployments"], operate ? ["logs", "Logs"] : null, ["variables", "Variables"], store ? ["backups", "Backups"] : null, manage ? ["settings", "Settings"] : null].filter(Boolean);
+  const tabs = [["overview", "Overview"], ["deployments", "Deployments"], operate ? ["logs", "Logs"] : null, manage ? ["terminal", "Terminal"] : null, ["variables", "Variables"], store ? ["backups", "Backups"] : null, manage ? ["settings", "Settings"] : null].filter(Boolean);
   const run = async (action, more = {}) => { const j = await post(`/resources/${id}/actions`, { action, ...more }); app.go(`${base}/job/${j.job_id}`); };
   const head = () => app.head({ title: r.name, back: [`projects/${p.id}/${env.id}`, `${p.name} · ${env.name}`], state: state(r.state) });
   head();
@@ -20,7 +20,7 @@ export async function view(app, id, tab = "overview", jobId) {
   const nav = h("div", { class: "tabs2", role: "navigation", "aria-label": r.name }, tabs.map(([t, l]) => h("a", { href: `#/${base}/${t}`, "aria-current": t === tab || (tab === "job" && t === "deployments") ? "page" : null }, l)));
   const body = h("div", { class: "stack-y" });
   const live = (fn) => app.live(async () => { try { const n = await get("/resources/" + id), was = r.state; r = n; if (was !== r.state) head(); fn?.(); } catch (e) { if (e.status === 404) { toast(`${r.name} was removed`); app.go(`projects/${p.id}/${env.id}`); return false; } throw e; } return true; }, 2500);
-  const T = { overview, deployments, job, logs, variables, backups, settings };
+  const T = { overview, deployments, job, logs, terminal, variables, backups, settings };
   await (T[tab] || overview)();
   return h("div", { class: "stack-y wide" }, nav, body);
 
@@ -92,21 +92,104 @@ export async function view(app, id, tab = "overview", jobId) {
     if (r.deployed_at || r.state === "running") await load(); else clear(box, h("p", { class: "muted" }, "There is nothing to read before the first deployment."));
     live();
   }
+  function terminal() {
+    if (!manage) { body.append(h("p", { class: "muted" }, "Only owners and administrators can open a terminal.")); return; }
+    const containers = Array.isArray(r.stats?.containers) && r.stats.containers.length ? r.stats.containers : [];
+    const pick = containers.length > 1 ? select({ "aria-label": "Container" }, containers.map((c) => [c, c]), containers[0]) : null;
+    let cwd = "/", runningJob = null, hIdx = 0;
+    const history = [];
+    const out = h("pre", { class: "log-b term-b", tabindex: "0", "aria-label": "Terminal output" });
+    const cwdEl = h("span", { class: "log-s" }, `${r.slug}:${cwd}`);
+    const promptEl = h("span", { class: "term-p" }, "$");
+    const cmdIn = input({ class: "term-in", placeholder: "Run a command inside the container (e.g. ls -la)", "aria-label": "Command" });
+    const stopBtn = act("Stop", async () => { if (runningJob) { await api("DELETE", "/v1/deploy/jobs/" + runningJob); toast("Stopping"); } }, { cls: "sm ghost" });
+    stopBtn.hidden = true;
+    const clearBtn = act("Clear", () => clear(out), { cls: "sm ghost" });
+    const note = h("div", {});
+    const syncState = () => {
+      const up = r.state === "running";
+      cmdIn.disabled = !up || !!runningJob;
+      clear(note, up ? null : h("p", { class: "muted" }, "Start or deploy this app to use the terminal."));
+    };
+    const appendLine = (text, cls = "ln") => { out.append(h("span", { class: cls }, text + "\n")); out.scrollTop = out.scrollHeight; };
+    const form = h("form", { class: "term-bar", onsubmit: async (e) => {
+      e.preventDefault();
+      const command = cmdIn.value.trim();
+      if (!command || runningJob || r.state !== "running") return;
+      history.push(command); hIdx = history.length; cmdIn.value = "";
+      appendLine(`${r.slug}:${cwd} $ ${command}`, "ln term-cmd");
+      try {
+        const res = await post(`/resources/${id}/actions`, { action: "exec", command, cwd, ...(pick ? { container: pick.value } : {}) });
+        runningJob = res.job_id; stopBtn.hidden = false; syncState();
+        let seq = -1;
+        app.live(async () => {
+          if (runningJob !== res.job_id) return false;
+          const j = await get(`/jobs/${res.job_id}?after=${seq}`);
+          if (j.log.length) { seq = j.log.at(-1).seq; for (const l of j.log) appendLine(l.text); }
+          if (!active(j) && j.log.length < 500) {
+            if (j.result?.cwd) { cwd = j.result.cwd; cwdEl.textContent = `${r.slug}:${cwd}`; }
+            if (j.state === "failed" && j.error) appendLine(j.error, "ln bad");
+            else if (Number.isInteger(j.result?.exit_code) && j.result.exit_code !== 0) appendLine(`exit ${j.result.exit_code}`, "ln bad");
+            runningJob = null; stopBtn.hidden = true; syncState(); cmdIn.focus?.();
+            return false;
+          }
+          return true;
+        }, 500);
+      } catch (err) { appendLine(err.message, "ln bad"); runningJob = null; stopBtn.hidden = true; syncState(); }
+    } }, promptEl, cmdIn, h("button", { type: "submit", class: "sm primary" }, "Run"));
+    cmdIn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowUp" && history.length) { e.preventDefault(); hIdx = Math.max(0, hIdx - 1); cmdIn.value = history[hIdx] || ""; }
+      else if (e.key === "ArrowDown" && history.length) { e.preventDefault(); hIdx = Math.min(history.length, hIdx + 1); cmdIn.value = history[hIdx] || ""; }
+      else if (e.key === "c" && e.ctrlKey && runningJob) { e.preventDefault(); api("DELETE", "/v1/deploy/jobs/" + runningJob).catch(() => {}); }
+    });
+    syncState(); live(syncState);
+    body.append(note, h("div", { class: "log term" },
+      h("div", { class: "log-h" }, cwdEl, pick, h("span", { class: "spacer" }), stopBtn, clearBtn),
+      out, form),
+      h("p", { class: "hint" }, "Commands run inside the container with a 60-second limit. Use Up/Down for earlier commands. Each session is recorded in Activity."));
+  }
   function variables() {
     const ed = varEditor(r.vars, { others: over.resources.filter((x) => x.env_id === r.env_id && x.id !== id), disabled: !manage });
     const save = async () => { await api("PUT", `/v1/deploy/resources/${id}/vars`, { vars: ed.value() }); };
     body.append(h("p", { class: "muted" }, "Changes take effect with the next deployment."), ed.el, manage ? h("div", { class: "row line" }, act("Save and deploy", async () => { await save(); await run("deploy"); }, { cls: "primary" }), act("Only save", async () => { await save(); toast("Saved. It takes effect with the next deployment."); app.refresh(); })) : null);
     live();
   }
-  function backups() {
+  async function backups() {
     const box = h("div", {}), draw = () => { const js = r.jobs.filter((x) => x.kind === "backup" || x.kind === "restore");
-      clear(box, js.length ? h("ul", { class: "rows" }, js.map((j) => h("li", {}, h("div", { class: "rowlink still" }, jobState(j.state), h("span", { class: "row-main" }, h("b", {}, j.kind === "restore" ? "Put back" : ts(j.created_at)), h("span", { class: "sub" }, [j.kind === "restore" ? null : j.actor === "schedule" ? "Automatic" : "By hand", j.result.size ? bytes(j.result.size) : null, j.error || null].filter(Boolean).join(" · "))),
+      clear(box, js.length ? h("ul", { class: "rows" }, js.map((j) => h("li", {}, h("div", { class: "rowlink still" }, jobState(j.state), h("span", { class: "row-main" }, h("b", {}, j.kind === "restore" ? "Put back" : ts(j.created_at)), h("span", { class: "sub" }, [j.kind === "restore" ? null : j.actor === "schedule" ? "Automatic" : "By hand", j.result.size ? bytes(j.result.size) : null, j.result.remote_bucket ? `copied to ${j.result.remote_bucket}` : null, j.error || null].filter(Boolean).join(" · "))),
         j.kind === "backup" && j.state === "done" && manage ? act("Put back", () => { const c = input({ required: true }); ask({ title: "Put this backup back?", text: `Everything in ${r.name} is replaced by how it was then. A copy of how it is now is made first.`, fields: [field(`Type ${r.name} to confirm`, c)], ok: "Put back", danger: true, onok: () => run("restore", { job: j.id, confirm: c.value }) }); }, { cls: "sm" }) : null)))) : h("p", { class: "muted" }, "No backups yet.")); };
     draw(); live(draw);
     const b = r.config.backup, every = select({ disabled: !manage }, [["", "Never"], ["6", "Every 6 hours"], ["24", "Every day"], ["168", "Every week"]], b ? String(b.every_hours) : ""), keep = input({ type: "number", min: 1, max: 90, value: String(b?.keep ?? 7), disabled: !manage });
+    const remoteBox = h("section", { class: "form" });
+    const drawRemote = async () => {
+      const st = await get("/backup-storage");
+      const openEdit = () => {
+        const ep = input({ value: st.endpoint || "", placeholder: "Your storage address (starts with https://)", required: true });
+        const bk = input({ value: st.bucket || "", placeholder: "obuntu-backups", required: true });
+        const rg = input({ value: st.region || "auto", placeholder: "auto" });
+        const pf = input({ value: st.prefix || "", placeholder: "Optional folder prefix" });
+        const ak = input({ value: st.access_key || "", required: true });
+        const sk = h("input", { type: "password", autocomplete: "new-password", placeholder: st.has_secret ? "Stored. Type to replace it" : "Secret access key", required: !st.has_secret });
+        const en = h("input", { type: "checkbox", checked: st.configured ? !!st.enabled : true });
+        ask({ title: "Off-site backup storage (S3)", text: "Works with Cloudflare R2, Backblaze B2, AWS S3, MinIO and Hetzner Object Storage. Applies to every backup in this organisation.",
+          fields: [field("Endpoint URL", ep), field("Bucket", bk), field("Region", rg), field("Folder prefix", pf), field("Access key", ak), field("Secret key", sk), toggle(en, "Copy new backups here automatically", "Turn off to pause uploads while keeping the settings for restores.")],
+          ok: "Save storage", onok: async () => {
+            await api("PUT", "/v1/deploy/backup-storage", { endpoint: ep.value.trim(), bucket: bk.value.trim(), region: rg.value.trim() || "auto", prefix: pf.value.trim(), access_key: ak.value.trim(), ...(sk.value ? { secret_key: sk.value.trim() } : {}), enabled: en.checked });
+            toast("Off-site backup storage saved"); await drawRemote();
+          } });
+      };
+      clear(remoteBox, h("h2", { class: "sec-h" }, "Off-site backup copies"),
+        st.configured
+          ? [h("p", { class: "muted" }, st.enabled ? `Every backup is also copied to bucket ${st.bucket} (${st.endpoint}${st.prefix ? ", folder " + st.prefix : ""}). If the server disk fails, Put back fetches it from there.` : `Configured for bucket ${st.bucket} (${st.endpoint}), currently paused. Existing off-site backups can still be restored.`),
+             manage ? h("div", { class: "row" }, act("Change storage", openEdit, {}), act("Remove", () => ask({ title: "Remove off-site storage?", text: "New backups will stay only on the server. Files already in your bucket are not deleted.", ok: "Remove", danger: true, onok: async () => { await api("DELETE", "/v1/deploy/backup-storage"); toast("Off-site storage removed"); await drawRemote(); } }), { cls: "ghost" })) : null]
+          : [h("p", { class: "hint" }, `Backups are kept on ${r.server.name} itself. Add S3-compatible storage (Cloudflare R2, Backblaze B2, AWS S3 or MinIO) so every backup is also copied off-site.`),
+             manage ? h("div", { class: "row" }, act("Set up off-site storage", openEdit, {})) : null]);
+    };
+    await drawRemote();
     body.append(operate ? h("div", { class: "row" }, act("Back up now", async () => { await post(`/resources/${id}/actions`, { action: "backup" }); toast("The backup has started"); r = await get("/resources/" + id); draw(); }, { cls: "primary" })) : null, box,
-      h("section", { class: "form" }, h("h2", { class: "sec-h" }, "Automatic backups"), h("div", { class: "form-grid" }, field("How often", every), field("Keep the last", keep)), h("p", { class: "hint" }, `Backups are kept on ${r.server.name} itself. Copy them elsewhere too: if that disk breaks, they go with it.${r.kind === "database" && r.config.template !== "valkey" ? "" : " The app pauses for a moment while one is made."}`),
-        manage ? h("div", { class: "row" }, act("Save", async () => { await api("PATCH", "/v1/deploy/resources/" + id, { backup: every.value ? { every_hours: Number(every.value), keep: Number(keep.value) } : null }); toast("Saved"); })) : null));
+      h("section", { class: "form" }, h("h2", { class: "sec-h" }, "Automatic backups"), h("div", { class: "form-grid" }, field("How often", every), field("Keep the last", keep)), h("p", { class: "hint" }, `${r.kind === "database" && r.config.template !== "valkey" ? "Databases are backed up while running." : "The app pauses for a moment while a backup is made."}`),
+        manage ? h("div", { class: "row" }, act("Save", async () => { await api("PATCH", "/v1/deploy/resources/" + id, { backup: every.value ? { every_hours: Number(every.value), keep: Number(keep.value) } : null }); toast("Saved"); })) : null),
+      remoteBox);
   }
   function settings() {
     const c = r.config, s = c.source || {}, b = c.build || {}, git = s.type === "git", isApp = r.kind === "app";
