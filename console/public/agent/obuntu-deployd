@@ -332,7 +332,10 @@ class Host:
                    "-v", f"{STATE / 'proxy'}:/etc/caddy:ro", "-v", f"{PROXY}-data:/data", PROXY_IMAGE, timeout=600, check=False)
         if r.returncode:
             podman("rm", "-f", "--ignore", PROXY)
-            raise Failed(f"The web proxy can't start. Is another web server using port {self.cfg.get('http_port', 80)} or {self.cfg.get('https_port', 443)}? ({r.stderr.strip().splitlines()[-1][:160] if r.stderr.strip() else ''})")
+            why = (r.stderr.strip().splitlines() or ["no reason given"])[-1][:240]
+            if re.search(r"address already in use|bind:|rootlessport", why):
+                raise Failed(f"The web proxy can't start: another program on this server uses port {self.cfg.get('http_port', 80)} or {self.cfg.get('https_port', 443)}.")
+            raise Failed("The web proxy can't start: " + why)
         for net in {x["network"] for x in self.data.values()}:
             podman("network", "connect", net, PROXY, check=False)
 
@@ -849,7 +852,7 @@ def join(a):
     if CONFIG.exists() and not a.again:
         sys.exit("This server has already joined. Use --again to join with a new code.")
     if not shutil.which("podman") or not shutil.which("git"):
-        sys.exit("podman and git are needed: sudo apt install podman git aardvark-dns")
+        sys.exit("podman and git are needed: sudo apt install podman git aardvark-dns nftables")
     if not has_dns():
         sys.exit("aardvark-dns is needed, so that apps can find each other: sudo apt install aardvark-dns")
     cfg = {"url": check_url(a.url, a.allow_http).rstrip("/"), "http_port": a.http_port, "https_port": a.https_port}

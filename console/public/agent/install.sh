@@ -17,11 +17,13 @@ user=obuntu-deploy lib=/usr/local/lib/obuntu-deployd state=/var/lib/obuntu-deplo
 if [ "$remove" = 1 ]; then
   systemctl disable --now obuntu-deployd.service 2>/dev/null || true
   if id "$user" >/dev/null 2>&1; then
-    uid=$(id -u "$user")
-    run() { cd / && runuser -u "$user" -- env HOME="$state/home" XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
-    run podman ps -aq | while read -r c; do run podman rm -f -t 10 "$c" >/dev/null; done
-    if [ "$data" = 1 ]; then run podman system reset -f >/dev/null || true; fi
-    loginctl disable-linger "$user" || true; sleep 1
+    uid=$(id -u "$user")                    # everything of this user ends with its session, containers included
+    loginctl disable-linger "$user" 2>/dev/null || true
+    systemctl stop "user@$uid.service" 2>/dev/null || true
+    for sig in TERM KILL; do
+      for p in $(ps -o pid= -u "$user" 2>/dev/null); do kill -s "$sig" "$p" 2>/dev/null || true; done
+      sleep 2
+    done
     if [ "$data" = 1 ]; then userdel "$user"; rm -rf /var/lib/obuntu-deployd; fi
   fi
   rm -f "$unit" /etc/sysctl.d/60-obuntu-deployd.conf; rm -rf /usr/local/lib/obuntu-deployd; systemctl daemon-reload
@@ -36,9 +38,9 @@ for p in "$http" "$https"; do
 done
 
 say "Installing Podman and git"
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get -qq update
-apt-get -qq install -y --no-install-recommends podman git aardvark-dns netavark passt uidmap slirp4netns curl ca-certificates python3 dbus-user-session >/dev/null
+apt-get -qq install -y --no-install-recommends podman git aardvark-dns netavark nftables passt uidmap slirp4netns curl ca-certificates python3 dbus-user-session >/dev/null
 
 say "Making a separate user for your apps"
 install -d -m 0755 "$lib"

@@ -32,7 +32,7 @@ compliance evidence, and remote support).
  GitHub push ─────▶ (signed)                                                      └─▶ Caddy: ports 80 and 443
 ```
 
-1. **Servers › Connect a server** gives one command. It installs Podman, git and `aardvark-dns` from Ubuntu, makes the user `obuntu-deploy`
+1. **Servers › Connect a server** gives one command. It installs Podman, git, `aardvark-dns` and `nftables` from Ubuntu, makes the user `obuntu-deploy`
    (no password, no sudo), lets it use ports 80 and up (`net.ipv4.ip_unprivileged_port_start`), and starts `obuntu-deployd.service`.
    The code in the command works once, for an hour, and is swapped for the server's own token. Cloud stores only hashes of both.
 2. The server asks for work every 6 seconds, or every 1.5 seconds while somebody is looking. A job is a structured description, never a
