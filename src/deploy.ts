@@ -31,6 +31,7 @@ export interface Config {
   autodeploy?: boolean; backup?: { every_hours: number; keep: number };
 }
 interface Server { id: string; tenant_id: string; name: string; created_at: number; join_expires: number | null; token_hash: string | null; last_seen: number | null; hot_until: number; facts: string; domain: string; https: number }
+interface Replica { resource_id: string; server_id: string; tenant_id: string; state: string; state_note: string; stats: string; deployed_at: number | null; created_at: number }
 interface Resource { id: string; tenant_id: string; project_id: string; env_id: string; server_id: string; kind: Kind; name: string; slug: string; config: string; vars_enc: string; hook_enc: string; state: string; state_note: string; stats: string; created_at: number; updated_at: number; deployed_at: number | null }
 interface Job { id: string; tenant_id: string; server_id: string; resource_id: string; kind: string; state: string; actor: string; cause: string; spec_enc: string; result: string; error: string; created_at: number; started_at: number | null; finished_at: number | null; touched_at: number | null }
 
@@ -220,9 +221,9 @@ function dbUrl(slug: string, c: Config, vars: Record<string, Var>): string {
   const e = ENGINES.find((x) => x.id === c.template)!;
   return e.url.replace("{host}", slug).replace(/\{([A-Z_]+)\}/g, (_m, k) => encodeURIComponent(vars[k]?.v ?? ""));
 }
-async function specOf(ctx: Ctx, db: D1Like, r: Resource): Promise<Spec> {
+async function specOf(ctx: Ctx, db: D1Like, r: Resource, serverOverride?: Server): Promise<Spec> {
   const c = parseJsonCol<Config>(r.config, { domains: [] }), p = await unseal<Private>(ctx, r.vars_enc, r.id);
-  const s = (await db.prepare("SELECT * FROM deploy_servers WHERE id=? AND tenant_id=?").bind(r.server_id, r.tenant_id).first<Server>())!;
+  const s = serverOverride ?? (await db.prepare("SELECT * FROM deploy_servers WHERE id=? AND tenant_id=?").bind(r.server_id, r.tenant_id).first<Server>())!;
   const url = c.domains[0] ? urlOf(s, c.domains[0]) : "";
   // {{other.NAME}} takes a variable of another resource in the same environment; {{database.URL}} is its address
   const others = new Map<string, Record<string, string>>();
@@ -264,9 +265,10 @@ async function specOf(ctx: Ctx, db: D1Like, r: Resource): Promise<Spec> {
 }
 
 // ---- jobs ----
-async function queue(ctx: Ctx, db: D1Like, r: Resource, kind: string, actor: string, cause = "", extra: Record<string, unknown> = {}, spec?: Spec): Promise<string> {
-  if (kind === "deploy" || kind === "logs") {                                 // the newest wish wins; one waiting job is enough
-    await db.prepare("UPDATE deploy_jobs SET state='cancelled', finished_at=? WHERE resource_id=? AND tenant_id=? AND kind=? AND state='queued'").bind(ctx.now, r.id, r.tenant_id, kind).run();
+const FANOUT = new Set(["deploy", "start", "stop", "restart", "remove"]);
+async function queueOnServer(ctx: Ctx, db: D1Like, r: Resource, serverId: string, kind: string, actor: string, cause = "", extra: Record<string, unknown> = {}, spec?: Spec): Promise<string> {
+  if (kind === "deploy" || kind === "logs") {                                 // the newest wish wins; one waiting job per server is enough
+    await db.prepare("UPDATE deploy_jobs SET state='cancelled', finished_at=? WHERE resource_id=? AND server_id=? AND tenant_id=? AND kind=? AND state='queued'").bind(ctx.now, r.id, serverId, r.tenant_id, kind).run();
   }
   const id = randomId(), pv = await unseal<Private>(ctx, r.vars_enc, r.id);      // secret values are hidden in every log line
   const mask = [...Object.values(pv.vars).filter((x) => x.secret && x.v.length >= 6).map((x) => x.v), ...(pv.git_token ? [pv.git_token] : [])];
@@ -278,8 +280,22 @@ async function queue(ctx: Ctx, db: D1Like, r: Resource, kind: string, actor: str
       for (const k of [remote.access_key, remote.secret_key]) if (k.length >= 6) mask.push(k);
     }
   }
+  const srv = serverId === r.server_id ? undefined : (await db.prepare("SELECT * FROM deploy_servers WHERE id=? AND tenant_id=?").bind(serverId, r.tenant_id).first<Server>()) ?? undefined;
+  const s = spec ? { ...spec, routes: srv ? parseJsonCol<Config>(r.config, { domains: [] }).domains.map((host) => ({ host, https: usesHttps(srv, host) })) : spec.routes } : await specOf(ctx, db, r, srv);
   await db.prepare("INSERT INTO deploy_jobs (id, tenant_id, server_id, resource_id, kind, actor, cause, spec_enc, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .bind(id, r.tenant_id, r.server_id, r.id, kind, actor, cause.slice(0, 200), await seal(ctx, { spec: spec ?? (await specOf(ctx, db, r)), mask, ...more }, id), ctx.now).run();
+    .bind(id, r.tenant_id, serverId, r.id, kind, actor, cause.slice(0, 200), await seal(ctx, { spec: s, mask, ...more }, id), ctx.now).run();
+  return id;
+}
+async function queue(ctx: Ctx, db: D1Like, r: Resource, kind: string, actor: string, cause = "", extra: Record<string, unknown> = {}, spec?: Spec): Promise<string> {
+  const id = await queueOnServer(ctx, db, r, r.server_id, kind, actor, cause, extra, spec);
+  if (FANOUT.has(kind)) {
+    const { results: reps } = await db.prepare("SELECT server_id FROM deploy_replicas WHERE resource_id=? AND tenant_id=? AND state<>'removing'").bind(r.id, r.tenant_id).all<{ server_id: string }>();
+    for (const rep of reps) {
+      await queueOnServer(ctx, db, r, rep.server_id, kind, actor, cause, extra, spec);
+      if (kind === "deploy") await db.prepare("UPDATE deploy_replicas SET state='starting' WHERE resource_id=? AND server_id=?").bind(r.id, rep.server_id).run();
+      else if (kind === "remove") await db.prepare("UPDATE deploy_replicas SET state='removing' WHERE resource_id=? AND server_id=?").bind(r.id, rep.server_id).run();
+    }
+  }
   const drop = kind === "logs" ? 1 : kind === "exec" ? 20 : KEEP_JOBS;         // keep history short
   const where = kind === "logs" ? "kind='logs'" : kind === "exec" ? "kind='exec'" : "kind NOT IN ('logs','exec')";
   const { results: old } = await db.prepare(`SELECT id FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND ${where} AND state NOT IN ('queued','running') ORDER BY created_at DESC LIMIT 200 OFFSET ?`).bind(r.id, r.tenant_id, drop).all<{ id: string }>();
@@ -290,28 +306,35 @@ async function queue(ctx: Ctx, db: D1Like, r: Resource, kind: string, actor: str
   if (!["logs", "backup", "exec"].includes(kind)) await db.prepare("UPDATE deploy_resources SET updated_at=? WHERE id=?").bind(ctx.now, r.id).run();
   return id;
 }
-const jobOut = (j: Job) => ({ id: j.id, resource_id: j.resource_id, kind: j.kind, state: j.state, actor: j.actor, cause: j.cause, error: j.error, result: parseJsonCol(j.result, {}),
+const jobOut = (j: Job) => ({ id: j.id, resource_id: j.resource_id, server_id: j.server_id, kind: j.kind, state: j.state, actor: j.actor, cause: j.cause, error: j.error, result: parseJsonCol(j.result, {}),
   created_at: iso(j.created_at), started_at: j.started_at ? iso(j.started_at) : null, finished_at: j.finished_at ? iso(j.finished_at) : null });
 const serverOut = (s: Server, now: number) => ({ id: s.id, name: s.name, domain: s.domain, https: !!s.https, facts: parseJsonCol(s.facts, {}), created_at: iso(s.created_at),
   last_seen: s.last_seen ? iso(s.last_seen) : null, joined: !!s.token_hash, online: !!s.token_hash && !!s.last_seen && now - s.last_seen < ONLINE_MS });
-function resourceOut(r: Resource, s: Server | undefined) {
+function replicaOut(rep: Replica, s: Server | undefined, now: number) {
+  return { server_id: rep.server_id, server_name: s?.name ?? rep.server_id, online: !!s && !!s.token_hash && !!s.last_seen && now - s.last_seen < ONLINE_MS,
+    state: rep.state, state_note: rep.state_note, stats: parseJsonCol(rep.stats, {}), deployed_at: rep.deployed_at ? iso(rep.deployed_at) : null };
+}
+function resourceOut(r: Resource, s: Server | undefined, reps: Replica[] = [], servers: Server[] = [], now = 0) {
   const { compose: _compose, ...c } = parseJsonCol<Config>(r.config, { domains: [] });      // may hold passwords: see getResource
   void _compose;
   return { id: r.id, project_id: r.project_id, env_id: r.env_id, server_id: r.server_id, kind: r.kind, name: r.name, slug: r.slug, config: c, state: r.state, state_note: r.state_note,
-    stats: parseJsonCol(r.stats, {}), urls: s ? c.domains.map((d) => urlOf(s, d)) : [], created_at: iso(r.created_at), deployed_at: r.deployed_at ? iso(r.deployed_at) : null };
+    stats: parseJsonCol(r.stats, {}), urls: s ? c.domains.map((d) => urlOf(s, d)) : [],
+    replicas: reps.map((x) => replicaOut(x, servers.find((sv) => sv.id === x.server_id), now)),
+    created_at: iso(r.created_at), deployed_at: r.deployed_at ? iso(r.deployed_at) : null };
 }
 
 export async function overview(ctx: Ctx, req: Request): Promise<Response> {
   const a = await admin(ctx, req, "deploy.read");
   await heat(a, ctx);
   const all = async <T>(q: string) => (await a.db.prepare(q).bind(a.tid).all<T>()).results;
-  const [servers, projects, envs, resources, jobs, storage] = await Promise.all([
+  const [servers, projects, envs, resources, replicas, jobs, storage] = await Promise.all([
     all<Server>("SELECT * FROM deploy_servers WHERE tenant_id=? ORDER BY created_at"), all<any>("SELECT * FROM deploy_projects WHERE tenant_id=? ORDER BY name"),
     all<any>("SELECT * FROM deploy_envs WHERE tenant_id=? ORDER BY created_at"), all<Resource>("SELECT * FROM deploy_resources WHERE tenant_id=? ORDER BY created_at"),
+    all<Replica>("SELECT * FROM deploy_replicas WHERE tenant_id=? ORDER BY created_at"),
     all<Job>("SELECT * FROM deploy_jobs WHERE tenant_id=? AND kind NOT IN ('logs','exec') ORDER BY created_at DESC LIMIT 60"),
     a.db.prepare("SELECT endpoint, bucket, region, prefix, enabled, updated_at FROM deploy_backup_storage WHERE tenant_id=?").bind(a.tid).first<Omit<BackupStorageRow, "tenant_id" | "creds_enc">>()]);
   return json({ servers: servers.map((s) => serverOut(s, ctx.now)), projects: projects.map((p) => ({ id: p.id, name: p.name, description: p.description })), envs: envs.map((e) => ({ id: e.id, project_id: e.project_id, name: e.name })),
-    resources: resources.map((r) => resourceOut(r, servers.find((s) => s.id === r.server_id))), jobs: jobs.map(jobOut),
+    resources: resources.map((r) => resourceOut(r, servers.find((s) => s.id === r.server_id), replicas.filter((x) => x.resource_id === r.id), servers, ctx.now)), jobs: jobs.map(jobOut),
     backup_storage: storage ? { configured: true, enabled: !!storage.enabled, endpoint: storage.endpoint, bucket: storage.bucket, region: storage.region, prefix: storage.prefix, updated_at: iso(storage.updated_at) } : { configured: false, enabled: false } });
 }
 export async function getBackupStorage(ctx: Ctx, req: Request): Promise<Response> {
@@ -384,7 +407,7 @@ export async function patchServer(ctx: Ctx, req: Request, id: string): Promise<R
 }
 export async function deleteServer(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await admin(ctx, req, "deploy.manage"), s = await one<Server>(a, "deploy_servers", id, "server");
-  const n = await a.db.prepare("SELECT COUNT(*) AS n FROM deploy_resources WHERE server_id=?").bind(id).first<{ n: number }>();
+  const n = await a.db.prepare("SELECT (SELECT COUNT(*) FROM deploy_resources WHERE server_id=?) + (SELECT COUNT(*) FROM deploy_replicas WHERE server_id=?) AS n").bind(id, id).first<{ n: number }>();
   if (n?.n) throw new HttpError(409, "in_use", `Remove the ${n.n === 1 ? "app" : `${n.n} apps`} on this server first.`);
   await a.db.prepare("DELETE FROM deploy_servers WHERE id=?").bind(id).run();
   await audit(ctx, a.tid, a.who, "deploy.server.remove", s.name, a.db);
@@ -433,13 +456,28 @@ export async function deleteEnv(ctx: Ctx, req: Request, id: string): Promise<Res
 }
 
 // ---- resources ----
-async function setDomains(a: Admin, serverId: string, rid: string, domains: string[]) {
-  for (const d of domains) {
-    const o = await a.db.prepare("SELECT resource_id FROM deploy_domains WHERE server_id=? AND domain=?").bind(serverId, d).first<{ resource_id: string }>();
-    if (o && o.resource_id !== rid) throw new HttpError(409, "domain_in_use", `${d} is already used by another app on this server.`);
+async function parseExtraServers(a: Admin, kind: Kind, primaryId: string, c: Config, raw: unknown): Promise<Server[]> {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 10) throw bad("Choose at most 10 extra servers");
+  const ids = [...new Set(raw.map(String))].filter((x) => x !== primaryId);
+  if (!ids.length) return [];
+  if (kind !== "app") throw bad("Only stateless apps can run on several servers");
+  if (c.volumes?.length) throw bad("Apps with local storage folders stay on one server so files don't diverge. Use a database or off-site storage to run on several servers.");
+  const out: Server[] = [];
+  for (const sid of ids) out.push(await one<Server>(a, "deploy_servers", sid, "server"));
+  return out;
+}
+async function setDomains(a: Admin, serverIds: string[], rid: string, domains: string[]) {
+  for (const serverId of serverIds) {
+    for (const d of domains) {
+      const o = await a.db.prepare("SELECT resource_id FROM deploy_domains WHERE server_id=? AND domain=?").bind(serverId, d).first<{ resource_id: string }>();
+      if (o && o.resource_id !== rid) throw new HttpError(409, "domain_in_use", `${d} is already used by another app on this server.`);
+    }
   }
   await a.db.prepare("DELETE FROM deploy_domains WHERE resource_id=?").bind(rid).run();
-  for (const d of domains) await a.db.prepare("INSERT INTO deploy_domains (server_id, domain, tenant_id, resource_id) VALUES (?,?,?,?)").bind(serverId, d, a.tid, rid).run();
+  for (const serverId of serverIds)
+    for (const d of domains)
+      await a.db.prepare("INSERT INTO deploy_domains (server_id, domain, tenant_id, resource_id) VALUES (?,?,?,?)").bind(serverId, d, a.tid, rid).run();
 }
 export async function createResource(ctx: Ctx, req: Request): Promise<Response> {
   const a = await admin(ctx, req, "deploy.manage"), b = (await readJson(req, 256 * 1024)) as Record<string, any>;
@@ -449,6 +487,7 @@ export async function createResource(ctx: Ctx, req: Request): Promise<Response> 
   const srv = await one<Server>(a, "deploy_servers", b.server_id, "server");
   const name = str(b.name, "Name", NAME_RE, 80), id = randomId();
   const c = parseConfig(kind, b);
+  const extras = await parseExtraServers(a, kind, srv.id, c, b.extra_server_ids);
   let slug = slugify(name);
   for (let n = 2; await a.db.prepare("SELECT id FROM deploy_resources WHERE env_id=? AND slug=?").bind(env.id, slug).first(); n++) slug = `${slugify(name)}-${n}`;
   if (kind !== "database" && !c.domains.length && srv.domain) {
@@ -463,29 +502,36 @@ export async function createResource(ctx: Ctx, req: Request): Promise<Response> 
   for (const [k, v] of Object.entries(defaults)) if (!p.vars[k]) p.vars[k] = v === "{{secret}}" ? { v: secret(), secret: true } : { v };
   if (kind === "database") c.backup ??= { every_hours: 24, keep: 7 };
   if (kind === "app") c.autodeploy ??= c.source?.type === "git";
-  await setDomains(a, srv.id, id, c.domains);
+  await setDomains(a, [srv.id, ...extras.map((x) => x.id)], id, c.domains);
   await a.db.prepare("INSERT INTO deploy_resources (id, tenant_id, project_id, env_id, server_id, kind, name, slug, config, vars_enc, hook_enc, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
     .bind(id, a.tid, env.project_id, env.id, srv.id, kind, name, slug, JSON.stringify(c), await seal(ctx, p, id), await seal(ctx, secret(32), id), ctx.now, ctx.now).run();
-  await audit(ctx, a.tid, a.who, "deploy.create", `${kind} ${name}`, a.db);
+  for (const ex of extras)
+    await a.db.prepare("INSERT INTO deploy_replicas (resource_id, server_id, tenant_id, state, created_at) VALUES (?,?,?,?,?)").bind(id, ex.id, a.tid, "new", ctx.now).run();
+  await audit(ctx, a.tid, a.who, "deploy.create", `${kind} ${name}${extras.length ? ` (${extras.length + 1} servers)` : ""}`, a.db);
   const r = await one<Resource>(a, "deploy_resources", id, "app");
   let job: string | null = null;
   if (b.deploy !== false) {
     try { job = await queue(ctx, a.db, r, "deploy", a.who, "First deployment"); }
     catch (e) {                                                                  // e.g. a variable that points at nothing: undo, so the form can be corrected
+      await a.db.prepare("DELETE FROM deploy_replicas WHERE resource_id=?").bind(id).run();
       await a.db.prepare("DELETE FROM deploy_domains WHERE resource_id=?").bind(id).run();
       await a.db.prepare("DELETE FROM deploy_resources WHERE id=?").bind(id).run();
       throw e;
     }
     await a.db.prepare("UPDATE deploy_resources SET state='starting' WHERE id=?").bind(id).run();
   }
-  return json({ id, slug, job_id: job, domains: c.domains }, 201);
+  return json({ id, slug, job_id: job, domains: c.domains, extra_server_ids: extras.map((x) => x.id) }, 201);
 }
 export async function getResource(ctx: Ctx, req: Request, id: string): Promise<Response> {
   const a = await admin(ctx, req, "deploy.read"), r = await one<Resource>(a, "deploy_resources", id, "app");
   await heat(a, ctx);
   const s = await one<Server>(a, "deploy_servers", r.server_id, "server"), p = await unseal<Private>(ctx, r.vars_enc, r.id);
-  const { results: jobs } = await a.db.prepare("SELECT * FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind NOT IN ('logs','exec') ORDER BY created_at DESC LIMIT 40").bind(id, a.tid).all<Job>();
-  return json({ ...resourceOut(r, s), server: serverOut(s, ctx.now), vars: Object.entries(p.vars).map(([name, x]) => ({ name, value: x.secret ? null : x.v, secret: !!x.secret, build: !!x.build })),
+  const [{ results: jobs }, { results: reps }, { results: servers }] = await Promise.all([
+    a.db.prepare("SELECT * FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind NOT IN ('logs','exec') ORDER BY created_at DESC LIMIT 40").bind(id, a.tid).all<Job>(),
+    a.db.prepare("SELECT * FROM deploy_replicas WHERE resource_id=? AND tenant_id=? ORDER BY created_at").bind(id, a.tid).all<Replica>(),
+    a.db.prepare("SELECT * FROM deploy_servers WHERE tenant_id=?").bind(a.tid).all<Server>(),
+  ]);
+  return json({ ...resourceOut(r, s, reps, servers, ctx.now), server: serverOut(s, ctx.now), vars: Object.entries(p.vars).map(([name, x]) => ({ name, value: x.secret ? null : x.v, secret: !!x.secret, build: !!x.build })),
     has_git_token: !!p.git_token, compose: a.manage ? parseJsonCol<Config>(r.config, { domains: [] }).compose ?? null : null, hook_path: `/v1/hooks/${a.tid}/${r.id}`, jobs: jobs.map(jobOut) });
 }
 export async function patchResource(ctx: Ctx, req: Request, id: string): Promise<Response> {
@@ -493,7 +539,34 @@ export async function patchResource(ctx: Ctx, req: Request, id: string): Promise
   const c = parseConfig(r.kind, b, parseJsonCol<Config>(r.config, { domains: [] }));
   const p = await unseal<Private>(ctx, r.vars_enc, r.id);
   if (b.git_token !== undefined) { if (b.git_token && !/^[\x21-\x7e]{4,400}$/.test(String(b.git_token))) throw bad("That access token is not valid"); p.git_token = b.git_token || undefined; }
-  if (b.domains !== undefined) await setDomains(a, r.server_id, id, c.domains);
+  const { results: curReps } = await a.db.prepare("SELECT * FROM deploy_replicas WHERE resource_id=? AND tenant_id=?").bind(id, a.tid).all<Replica>();
+  if (c.volumes?.length && curReps.length && b.extra_server_ids === undefined)
+    throw bad("Remove extra servers before adding local storage folders.");
+  let nextServerIds = [r.server_id, ...curReps.filter((x) => x.state !== "removing").map((x) => x.server_id)];
+  if (b.extra_server_ids !== undefined) {
+    const extras = await parseExtraServers(a, r.kind, r.server_id, c, b.extra_server_ids);
+    const wantIds = new Set(extras.map((x) => x.id));
+    const curIds = new Set(curReps.map((x) => x.server_id));
+    nextServerIds = [r.server_id, ...extras.map((x) => x.id)];
+    await setDomains(a, nextServerIds, id, c.domains);
+    for (const ex of extras) {
+      if (!curIds.has(ex.id))
+        await a.db.prepare("INSERT INTO deploy_replicas (resource_id, server_id, tenant_id, state, created_at) VALUES (?,?,?,?,?)").bind(id, ex.id, a.tid, "new", ctx.now).run();
+    }
+    for (const rep of curReps) {
+      if (!wantIds.has(rep.server_id)) {
+        const rs = await a.db.prepare("SELECT * FROM deploy_servers WHERE id=? AND tenant_id=?").bind(rep.server_id, a.tid).first<Server>();
+        if (rs?.token_hash) {
+          await a.db.prepare("UPDATE deploy_replicas SET state='removing' WHERE resource_id=? AND server_id=?").bind(id, rep.server_id).run();
+          await queueOnServer(ctx, a.db, r, rep.server_id, "remove", a.who, "Removed from this server", { delete_data: false });
+        } else {
+          await a.db.prepare("DELETE FROM deploy_replicas WHERE resource_id=? AND server_id=?").bind(id, rep.server_id).run();
+        }
+      }
+    }
+  } else if (b.domains !== undefined) {
+    await setDomains(a, nextServerIds, id, c.domains);
+  }
   await a.db.prepare("UPDATE deploy_resources SET name=?, config=?, vars_enc=?, updated_at=? WHERE id=?")
     .bind(b.name === undefined ? r.name : str(b.name, "Name", NAME_RE, 80), JSON.stringify(c), await seal(ctx, p, id), ctx.now, id).run();
   await audit(ctx, a.tid, a.who, "deploy.update", `${r.name}: ${Object.keys(b).join(", ")}`, a.db);
@@ -526,7 +599,7 @@ export async function deleteResource(ctx: Ctx, req: Request, id: string): Promis
 }
 async function forget(db: D1Like, id: string) {
   await db.prepare("DELETE FROM deploy_logs WHERE job_id IN (SELECT id FROM deploy_jobs WHERE resource_id=?)").bind(id).run();
-  for (const t of ["deploy_jobs", "deploy_domains"]) await db.prepare(`DELETE FROM ${t} WHERE resource_id=?`).bind(id).run();
+  for (const t of ["deploy_jobs", "deploy_domains", "deploy_replicas"]) await db.prepare(`DELETE FROM ${t} WHERE resource_id=?`).bind(id).run();
   await db.prepare("DELETE FROM deploy_resources WHERE id=?").bind(id).run();
 }
 const ACTIONS: Record<string, Cap> = { deploy: "deploy.operate", restart: "deploy.operate", start: "deploy.operate", stop: "deploy.operate", logs: "deploy.operate", backup: "deploy.operate", rollback: "deploy.manage", restore: "deploy.manage", exec: "deploy.manage" };
@@ -652,15 +725,19 @@ export async function agentPoll(ctx: Ctx, req: Request): Promise<Response> {
   if (Array.isArray(b.resources)) for (const x of b.resources.slice(0, 500)) {
     if (!HEXID.test(String(x?.id)) || !["running", "starting", "stopped", "failed"].includes(x.state)) continue;
     const containers = Array.isArray(x.containers) ? x.containers.map(String).filter((c: string) => CONTAINER_RE.test(c)).slice(0, 20) : undefined;
-    await db.prepare("UPDATE deploy_resources SET state=?, state_note=?, stats=? WHERE id=? AND server_id=? AND state<>'removing' AND NOT EXISTS (SELECT 1 FROM deploy_jobs j WHERE j.resource_id=deploy_resources.id AND j.kind IN ('deploy','start','stop','restart','restore') AND j.state IN ('queued','running'))")
-      .bind(x.state, String(x.note ?? "").slice(0, 200), JSON.stringify({ cpu_pct: Number(x.cpu_pct) || 0, mem: Number(x.mem) || 0, ...(containers?.length ? { containers } : {}) }), x.id, s.id).run();
+    const statsJson = JSON.stringify({ cpu_pct: Number(x.cpu_pct) || 0, mem: Number(x.mem) || 0, ...(containers?.length ? { containers } : {}) });
+    const note = String(x.note ?? "").slice(0, 200);
+    await db.prepare("UPDATE deploy_resources SET state=?, state_note=?, stats=? WHERE id=? AND server_id=? AND state<>'removing' AND NOT EXISTS (SELECT 1 FROM deploy_jobs j WHERE j.resource_id=deploy_resources.id AND j.server_id=deploy_resources.server_id AND j.kind IN ('deploy','start','stop','restart','restore') AND j.state IN ('queued','running'))")
+      .bind(x.state, note, statsJson, x.id, s.id).run();
+    await db.prepare("UPDATE deploy_replicas SET state=?, state_note=?, stats=? WHERE resource_id=? AND server_id=? AND state<>'removing' AND NOT EXISTS (SELECT 1 FROM deploy_jobs j WHERE j.resource_id=deploy_replicas.resource_id AND j.server_id=deploy_replicas.server_id AND j.kind IN ('deploy','start','stop','restart','restore') AND j.state IN ('queued','running'))")
+      .bind(x.state, note, statsJson, x.id, s.id).run();
   }
   if (Math.floor((s.last_seen ?? 0) / MIN) !== Math.floor(ctx.now / MIN)) await everyMinute(ctx, db, s);
   const jobs: unknown[] = [];
   for (const lane of Array.isArray(b.lanes) ? b.lanes : []) {
     if (!Object.hasOwn(LANES, lane)) continue;
-    // jobs of one app run in order, and never two at the same time
-    const j = await db.prepare(`SELECT * FROM deploy_jobs WHERE server_id=? AND state='queued' AND kind IN (${LANES[lane]}) AND NOT EXISTS (SELECT 1 FROM deploy_jobs o WHERE o.resource_id=deploy_jobs.resource_id AND deploy_jobs.kind<>'logs' AND o.kind<>'logs' AND o.id<>deploy_jobs.id AND (o.state='running' OR (o.state='queued' AND o.created_at<deploy_jobs.created_at))) ORDER BY created_at LIMIT 1`).bind(s.id).first<Job>();
+    // jobs of one app on one server run in order, while different servers run their replicas in parallel
+    const j = await db.prepare(`SELECT * FROM deploy_jobs WHERE server_id=? AND state='queued' AND kind IN (${LANES[lane]}) AND NOT EXISTS (SELECT 1 FROM deploy_jobs o WHERE o.resource_id=deploy_jobs.resource_id AND o.server_id=deploy_jobs.server_id AND deploy_jobs.kind<>'logs' AND o.kind<>'logs' AND o.id<>deploy_jobs.id AND (o.state='running' OR (o.state='queued' AND o.created_at<deploy_jobs.created_at))) ORDER BY created_at LIMIT 1`).bind(s.id).first<Job>();
     if (!j) continue;
     const got = await db.prepare("UPDATE deploy_jobs SET state='running', started_at=?, touched_at=? WHERE id=? AND state='queued'").bind(ctx.now, ctx.now, j.id).run();
     if (got.meta.changes) jobs.push({ id: j.id, kind: j.kind, lane, ...(await unseal<object>(ctx, j.spec_enc, j.id)) });
@@ -697,8 +774,33 @@ export async function agentDone(ctx: Ctx, req: Request, id: string): Promise<Res
   if (j.state === "running") await db.prepare("UPDATE deploy_jobs SET state=?, error=?, result=?, finished_at=? WHERE id=?").bind(ok ? "done" : "failed", String(b.error ?? "").slice(0, 500), JSON.stringify(res), ctx.now, id).run();
   const r = await db.prepare("SELECT * FROM deploy_resources WHERE id=?").bind(j.resource_id).first<Resource>();
   if (!r) return json({ ok: true });
+  const isReplica = j.server_id !== r.server_id;
+  if (isReplica) {
+    if (j.kind === "remove") {
+      if (ok) {
+        await db.prepare("DELETE FROM deploy_replicas WHERE resource_id=? AND server_id=?").bind(r.id, j.server_id).run();
+        if (r.state === "removing") {
+          const left = await db.prepare("SELECT COUNT(*) AS n FROM deploy_jobs WHERE resource_id=? AND kind='remove' AND state IN ('queued','running')").bind(r.id).first<{ n: number }>();
+          if (!left?.n) await forget(db, r.id);
+        }
+      } else {
+        await db.prepare("UPDATE deploy_replicas SET state='failed', state_note=? WHERE resource_id=? AND server_id=?").bind("Removing did not work", r.id, j.server_id).run();
+      }
+    } else if (j.kind === "deploy") {
+      if (ok) await db.prepare("UPDATE deploy_replicas SET state='running', state_note='', deployed_at=? WHERE resource_id=? AND server_id=?").bind(ctx.now, r.id, j.server_id).run();
+      else if (j.state === "running") {
+        await db.prepare("UPDATE deploy_replicas SET state=?, state_note=? WHERE resource_id=? AND server_id=?").bind(b.old_still_runs ? "running" : "failed", b.old_still_runs ? "The last deployment failed. The version before it is still running." : String(b.error ?? "").slice(0, 200), r.id, j.server_id).run();
+        await audit(ctx, s.tenant_id, `server ${s.name}`, "deploy.failed", r.name, db);
+      }
+    } else if (ok && ["start", "restart"].includes(j.kind)) await db.prepare("UPDATE deploy_replicas SET state='running', state_note='' WHERE resource_id=? AND server_id=?").bind(r.id, j.server_id).run();
+    else if (ok && j.kind === "stop") await db.prepare("UPDATE deploy_replicas SET state='stopped', state_note='' WHERE resource_id=? AND server_id=?").bind(r.id, j.server_id).run();
+    return json({ ok: true });
+  }
   if (j.kind === "remove") {
-    if (ok) await forget(db, r.id); else await db.prepare("UPDATE deploy_resources SET state='failed', state_note=? WHERE id=?").bind("Removing did not work", r.id).run();
+    if (ok) {
+      const left = await db.prepare("SELECT COUNT(*) AS n FROM deploy_jobs WHERE resource_id=? AND kind='remove' AND state IN ('queued','running')").bind(r.id).first<{ n: number }>();
+      if (!left?.n) await forget(db, r.id);
+    } else await db.prepare("UPDATE deploy_resources SET state='failed', state_note=? WHERE id=?").bind("Removing did not work", r.id).run();
   } else if (j.kind === "deploy") {
     if (ok) await db.prepare("UPDATE deploy_resources SET state='running', state_note='', deployed_at=? WHERE id=?").bind(ctx.now, r.id).run();
     else if (j.state === "running") {
@@ -711,4 +813,4 @@ export async function agentDone(ctx: Ctx, req: Request, id: string): Promise<Res
   return json({ ok: true });
 }
 
-export const DEPLOY_TABLES = ["deploy_logs", "deploy_jobs", "deploy_domains", "deploy_resources", "deploy_envs", "deploy_projects", "deploy_servers", "deploy_backup_storage"];
+export const DEPLOY_TABLES = ["deploy_logs", "deploy_jobs", "deploy_domains", "deploy_replicas", "deploy_resources", "deploy_envs", "deploy_projects", "deploy_servers", "deploy_backup_storage"];

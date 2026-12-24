@@ -22,7 +22,7 @@ export async function view(app, id) {
   if (manage) app.actions(act("Connect a server", () => addServer(app), { cls: "primary", icon: "plus" }));
   const box = h("ul", { class: "rows wide" });
   const draw = (x) => clear(box, x.servers.map((s) => h("li", {}, h("a", { class: "rowlink", href: "#/servers/" + s.id }, glyph(s.name, "server"), h("span", { class: "row-main" }, h("b", {}, s.name),
-    h("span", { class: "sub" }, s.joined ? `${plural(x.resources.filter((r) => r.server_id === s.id).length, "app")} · ${bytes(s.facts.mem_used)} of ${bytes(s.facts.mem_total)} memory` : "Run the command to finish")), online(s), icon("chevron")))));
+    h("span", { class: "sub" }, s.joined ? `${plural(x.resources.filter((r) => r.server_id === s.id || r.replicas?.some((rep) => rep.server_id === s.id)).length, "app")} · ${bytes(s.facts.mem_used)} of ${bytes(s.facts.mem_total)} memory` : "Run the command to finish")), online(s), icon("chevron")))));
   draw(d); app.live(async () => { draw(await get("")); return true; }, 4000);
   return box;
 }
@@ -39,12 +39,15 @@ async function one(app, d, id, manage) {
   };
   draw(s);
   app.live(async () => { const x = (await get("")).servers.find((y) => y.id === id); if (x) { if (x.online !== s.online) app.head({ state: online(x) }); s = x; draw(x); } return true; }, 4000);
-  const rs = d.resources.filter((r) => r.server_id === id);
+  const rs = d.resources.filter((r) => r.server_id === id || r.replicas?.some((rep) => rep.server_id === id));
   const dom = input({ value: s.domain, placeholder: "apps.example.com", disabled: !manage }), tls = h("input", { type: "checkbox", checked: s.https, disabled: !manage });
   if (manage) app.actions(act("Rename", () => { const n = input({ value: s.name, required: true, maxlength: 80 }); ask({ title: "Rename server", fields: [field("Name", n)], onok: async () => { await api("PATCH", "/v1/deploy/servers/" + id, { name: n.value.trim() }); app.refresh(); } }); }, { cls: "ghost" }),
     act("Remove", () => rs.length ? toast(`Remove the ${plural(rs.length, "app")} on this server first`, true) : ask({ title: `Remove ${s.name}?`, text: "It can no longer get work from here. To clean up the server itself, run: sudo sh /usr/local/lib/obuntu-deployd/install.sh --remove", ok: "Remove", danger: true, onok: async () => { await api("DELETE", "/v1/deploy/servers/" + id); app.go("servers"); } }), { cls: "ghost" }));
   return h("div", { class: "stack-y wide" }, note, stats,
-    h("section", {}, h("h2", { class: "sec-h" }, "On this server"), rs.length ? h("ul", { class: "rows" }, rs.map((r) => h("li", {}, h("a", { class: "rowlink", href: "#/app/" + r.id }, glyph(r.name, r.kind), h("span", { class: "row-main" }, h("b", {}, r.name), h("span", { class: "sub" }, `${bytes(r.stats.mem)} memory`)), state(r.state), icon("chevron"))))) : h("p", { class: "muted" }, "Nothing yet.")),
+    h("section", {}, h("h2", { class: "sec-h" }, "On this server"), rs.length ? h("ul", { class: "rows" }, rs.map((r) => {
+      const rep = r.server_id === id ? null : r.replicas.find((x) => x.server_id === id);
+      return h("li", {}, h("a", { class: "rowlink", href: "#/app/" + r.id }, glyph(r.name, r.kind), h("span", { class: "row-main" }, h("b", {}, r.name), h("span", { class: "sub" }, `${rep ? "replica · " : ""}${bytes((rep ? rep.stats : r.stats).mem)} memory`)), state(rep ? rep.state : r.state), icon("chevron")));
+    })) : h("p", { class: "muted" }, "Nothing yet.")),
     h("section", { class: "form" }, h("h2", { class: "sec-h" }, "Web addresses"),
       field("Domain for new apps", dom, "A new app called shop gets shop.apps.example.com. Point *.apps.example.com to this server at your domain provider."),
       toggle(tls, "Secure addresses with HTTPS", "Certificates are requested and renewed for you. Addresses ending in localhost or sslip.io stay on plain HTTP."),

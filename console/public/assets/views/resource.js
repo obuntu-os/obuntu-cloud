@@ -34,7 +34,12 @@ export async function view(app, id, tab = "overview", jobId) {
       const c = r.config, src = c.source;
       clear(facts, kv([r.urls.length ? ["Web address", h("div", {}, r.urls.map((u) => h("div", {}, h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace(/^https?:\/\//, "")))))] : null,
         ["What it is", src?.type === "git" ? h("span", {}, h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, src.url.replace(/^https:\/\//, "")), `, branch ${src.branch}`) : src?.type === "image" ? src.image : c.template === "compose" ? "A Compose file" : `${KIND[r.kind]}: ${c.template}${c.version ? " " + c.version : ""}`],
-        ["Runs on", h("a", { href: "#/servers/" + r.server_id }, r.server.name)], ["Name for other apps", h("code", {}, r.slug)],
+        ["Runs on", r.replicas?.length
+          ? h("div", {}, [
+              h("div", { class: "row" }, h("a", { href: "#/servers/" + r.server_id }, r.server.name), state(r.state)),
+              ...r.replicas.map((x) => h("div", { class: "row" }, h("a", { href: "#/servers/" + x.server_id }, x.server_name), state(x.state), x.stats?.mem ? h("span", { class: "sub" }, bytes(x.stats.mem)) : null)),
+            ])
+          : h("a", { href: "#/servers/" + r.server_id }, r.server.name)], ["Name for other apps", h("code", {}, r.slug)],
         r.state === "running" && r.stats.mem ? ["Uses now", `${bytes(r.stats.mem)} memory, ${Math.round(r.stats.cpu_pct)}% of a processor core`] : null, ["Last deployed", ts(r.deployed_at)]]));
       const js = r.jobs.filter((x) => x.kind !== "backup").slice(0, 4);
       clear(last, h("h2", { class: "sec-h" }, "Recent"), js.length ? jobRows(js, (x) => app.go(`${base}/job/${x.id}`)) : h("p", { class: "muted" }, "Nothing yet."));
@@ -199,12 +204,16 @@ export async function view(app, id, tab = "overview", jobId) {
     f.domains.value = c.domains.join("\n"); f.vols.value = (c.volumes || []).map((v) => v.path).join("\n");
     const isC = c.template === "compose", file = h("textarea", { rows: 16, spellcheck: "false" }), part = input({ value: c.main || "", placeholder: "Found by its port" }), cport = input({ type: "number", min: 1, max: 65535, value: c.port ? String(c.port) : "", placeholder: "Found in the file" });
     file.value = r.compose || "";
+    const otherServers = isApp ? over.servers.filter((sv) => sv.id !== r.server_id) : [];
+    const curExtra = new Set((r.replicas || []).filter((x) => x.state !== "removing").map((x) => x.server_id));
+    const extraBoxes = otherServers.map((sv) => ({ id: sv.id, name: sv.name, cb: h("input", { type: "checkbox", checked: curExtra.has(sv.id) }) }));
     const save = async () => {
       const o = isC ? { name: f.name.value.trim(), compose: file.value, main: part.value.trim(), port: cport.value ? Number(cport.value) : null } : { name: f.name.value.trim(), memory_mb: f.mem.value ? Number(f.mem.value) : null };
       if (r.kind !== "database") o.domains = f.domains.value.split(/[\s,]+/).filter(Boolean);
       if (isApp) { o.source = git ? { type: "git", url: f.url.value, branch: f.branch.value, dir: f.dir.value } : { type: "image", image: f.image.value }; o.port = Number(f.port.value); o.health_path = f.health.value.trim();
         if (git) { o.build = { type: f.build.value, dockerfile: f.df.value, build_command: f.bcmd.value, start_command: f.start.value, publish_dir: f.pub.value }; if (f.token.value) o.git_token = f.token.value; }
-        o.volumes = f.vols.value.split("\n").map((x) => x.trim()).filter(Boolean).map((path) => (c.volumes || []).find((v) => v.path === path) || { path }); }
+        o.volumes = f.vols.value.split("\n").map((x) => x.trim()).filter(Boolean).map((path) => (c.volumes || []).find((v) => v.path === path) || { path });
+        if (otherServers.length) o.extra_server_ids = extraBoxes.filter((x) => x.cb.checked).map((x) => x.id); }
       await api("PATCH", "/v1/deploy/resources/" + id, o);
     };
     body.append(h("form", { class: "form", onsubmit: (e) => e.preventDefault() },
@@ -214,6 +223,7 @@ export async function view(app, id, tab = "overview", jobId) {
       isC ? [field("Compose file", file), h("div", { class: "form-grid" }, field("Which part is the website", part), field("Its port", cport))] : null,
       isC ? null : h("h2", { class: "sec-h" }, "Running"), isC ? null : h("div", { class: "form-grid" }, isApp ? [field("Port", f.port), field("Health check", f.health, "A page that only works when the app does. A new version goes online only after it answers.")] : null, field("Memory limit in MB", f.mem)),
       isApp ? field("Folders to keep", f.vols, "Files written here survive a new version. An app with storage goes offline for a few seconds while it is replaced.") : null,
+      isApp && otherServers.length ? [h("h2", { class: "sec-h" }, "Also run on other servers"), h("p", { class: "hint" }, "Deploy, restart and stop apply to every selected server. Only for apps without local storage folders."), ...extraBoxes.map((x) => toggle(x.cb, x.name))] : null,
       h("div", { class: "row line" }, act("Save and deploy", async () => { await save(); await run("deploy"); }, { cls: "primary" }), act("Only save", async () => { await save(); toast("Saved. It takes effect with the next deployment."); app.refresh(); }))),
     h("section", { class: "danger-zone" }, h("div", {}, h("h2", {}, `Remove ${r.name}`), h("p", { class: "muted" }, "Takes it offline and removes it from the server.")), act("Remove…", () => {
       const n = input({ required: true }), data = h("input", { type: "checkbox" });
