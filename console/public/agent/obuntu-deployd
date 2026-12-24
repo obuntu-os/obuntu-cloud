@@ -419,7 +419,7 @@ class Host:
         self.lock, self.proxy_lock, self.locks = threading.RLock(), threading.Lock(), {}
         self.busy = {}
         self.data = json.loads(DATA.read_text()) if DATA.exists() else {}
-        self.proxy_error, self.stats, self.stats_at, self.seen, self.seen_at = "", {}, 0, [], 0
+        self.proxy_error, self.proxy_at, self.stats, self.stats_at, self.seen, self.seen_at = "", -99.0, {}, 0, [], 0
 
     def save(self):
         with self.lock:
@@ -851,6 +851,32 @@ class Host:
             podman("start", *x["containers"], timeout=180)
 
     # ----- how everything is doing -----
+    def answers(self):
+        try:
+            socket.create_connection(("127.0.0.1", int(self.cfg.get("http_port", 80))), 3).close()
+            return True
+        except OSError:
+            return False
+
+    def mind_proxy(self):
+        """Apps can run while nobody can reach them: check the web proxy from outside, and start it again when it doesn't answer."""
+        if time.monotonic() - self.proxy_at < 30 or not any(x.get("upstream") for x in self.data.values()) or "build" in self.busy:
+            return
+        self.proxy_at = time.monotonic()
+        if self.answers():
+            self.proxy_error = ""
+            return
+        print("The web proxy does not answer. Starting it again.", file=sys.stderr, flush=True)
+        try:
+            podman("rm", "-f", "-t", "3", "--ignore", PROXY, check=False, timeout=60)
+            self.proxy()
+            for net in {x["network"] for x in self.data.values()}:
+                self.join_proxy(net)
+            time.sleep(1)
+            self.proxy_error = "" if self.answers() else "The web proxy does not answer, so web addresses don't work."
+        except (Failed, OSError, subprocess.SubprocessError) as e:
+            self.proxy_error = str(e)[:120]
+
     def report(self, force=False):
         now = time.monotonic()
         if not force and now - self.seen_at < 8:
@@ -959,6 +985,7 @@ def main_loop():
     while not stopping.is_set():
         try:
             f = facts(cfg)
+            host.mind_proxy()
             if host.proxy_error:
                 f["proxy_error"] = host.proxy_error
             r = cloud.post("/v1/agent/poll", {"facts": f, "fresh": fresh, "resources": host.report(), "lanes": [x for x in ("build", "data", "quick") if x not in host.busy]})
