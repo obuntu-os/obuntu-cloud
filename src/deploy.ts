@@ -130,7 +130,7 @@ export function parseConfig(kind: Kind, b: Record<string, any>, cur?: Config): C
   if (b.source !== undefined || !cur) {
     const s = b.source ?? {};
     if (s.type === "git") {
-      const url = String(s.url ?? "").trim().replace(/\/+$/, "");
+      const url = String(s.url ?? "").trim().replace(/\/+$/, "").replace(/^(?![a-z+]+:\/\/|[^/]*@)/i, "https://");
       if (url.length > 300 || !GIT_RE.test(url)) throw bad("Give the https:// address of the repository, without a password in it");
       const branch = String(s.branch || "main").trim();
       if (!BRANCH_RE.test(branch)) throw bad("That branch name is not valid");
@@ -143,7 +143,7 @@ export function parseConfig(kind: Kind, b: Record<string, any>, cur?: Config): C
     if (!["auto", "dockerfile", "static"].includes(type)) throw bad("Build must be auto, dockerfile or static");
     c.build = { type, dockerfile: rel(x.dockerfile, "Dockerfile"), publish_dir: rel(x.publish_dir, "Published folder"), build_command: cmd(x.build_command, "Build command"), start_command: cmd(x.start_command, "Start command") };
   }
-  if (b.port !== undefined || !c.port) c.port = int(b.port || (c.build?.type === "static" ? 80 : c.source?.type === "image" ? 80 : 3000), "Port", 1, 65535);
+  if (b.port !== undefined || !c.port) c.port = int(b.port !== undefined && b.port !== null && b.port !== "" ? b.port : (c.build?.type === "static" ? 80 : c.source?.type === "image" ? 80 : 3000), "Port", 1, 65535);
   if (b.health_path !== undefined) {
     if (b.health_path && !/^\/[A-Za-z0-9._~/?=&%-]{0,200}$/.test(b.health_path)) throw bad("The health check must be a path such as /health");
     c.health_path = b.health_path || undefined;
@@ -549,7 +549,7 @@ async function agent(ctx: Ctx, req: Request): Promise<{ db: D1Like; s: Server }>
   if (!s) throw no;
   return { db, s };
 }
-const LANES: Record<string, string> = { build: "'deploy','backup','restore'", quick: "'start','stop','restart','remove','logs'" };
+const LANES: Record<string, string> = { build: "'deploy'", data: "'backup','restore'", quick: "'start','stop','restart','remove','logs'" };
 export async function agentPoll(ctx: Ctx, req: Request): Promise<Response> {
   const { db, s } = await agent(ctx, req), b = (await readJson(req, 512 * 1024)) as Record<string, any>;
   await db.prepare("UPDATE deploy_servers SET last_seen=?, facts=? WHERE id=?").bind(ctx.now, JSON.stringify(cleanFacts(b.facts)), s.id).run();

@@ -1,71 +1,24 @@
-import { h, field, table, pill, stat, ts, toast, banner, clear, confirmTyped, card, kv, btn, icon, copyBtn, tag, dot } from "../dom.js";
+import { h, field, ts, toast, clear, copyBtn } from "../dom.js";
 import { api } from "../api.js";
-export const title = "Diagnostics";
-export const subtitle = "Service health, fleet-wide failing checks, SIEM forwarding and the administrator audit log.";
+import { act, ask, input, select } from "./deploy-ui.js";
+export const title = "Activity";
+export const subtitle = "Everything that was done here, and by whom.";
+const SAY = { "console.signin": "Signed in", "tenant.create": "Made the organisation", "tenant.update": "Changed the organisation", "invite.create": "Invited", "invite.accept": "Accepted the invitation", "invite.revoke": "Withdrew an invitation", "joincode.create": "Made a code to add a computer", "policy.publish": "Published rules", "device.enrol": "A computer joined", "device.revoke": "Removed a computer", "device.update": "Changed a computer", "device.lock": "Asked to lock", "device.wipe_request": "Asked to wipe", "admin.add": "Gave access to", "admin.remove": "Took access from", "admin.role": "Changed the role of", "rings.set": "Changed the waves", "compliance.archive": "Saved proof", "compliance.export": "Downloaded the security report", "gdpr.export": "Downloaded all data", "backup.pq.create": "Downloaded an encrypted backup", "webhook.create": "Added a receiver", "webhook.delete": "Removed a receiver", "webhook.update": "Changed a receiver", "webhook.test": "Tested a receiver", "scim.token.create": "Made a token for the identity provider", "scim.token.revoke": "Revoked a token", "device.leave": "A computer left", "device.key.rotate": "A computer renewed its key",
+  "deploy.server.add": "Added a server", "deploy.server.join": "The server connected", "deploy.server.code": "Made a new server command", "deploy.server.update": "Changed a server", "deploy.server.remove": "Removed a server", "deploy.project.add": "Made a project", "deploy.project.remove": "Deleted a project", "deploy.create": "Added", "deploy.deploy": "Deployed", "deploy.update": "Changed settings of", "deploy.variables": "Changed variables of", "deploy.secrets.view": "Looked at the passwords of", "deploy.restart": "Restarted", "deploy.start": "Started", "deploy.stop": "Stopped", "deploy.backup": "Backed up", "deploy.restore": "Put back a backup of", "deploy.rollback": "Went back to an earlier version of", "deploy.remove": "Removed", "deploy.cancel": "Stopped a job", "deploy.failed": "The deployment failed of", "deploy.backup.failed": "The backup failed of" };
+const bad = (a) => /failed$/.test(a);
+
 export async function view(app) {
-  const [rep, events, hooks, health] = await Promise.all([
-    app.can("compliance.read") ? app.data.compliance() : null,
-    app.can("audit.read") ? app.data.audit() : [],
-    app.can("webhooks.read") ? app.data.webhooks().catch(() => []) : [],
-    api("GET", "/healthz").then(() => "ok", () => "unreachable"),
-  ]);
-  const failing = new Map();
-  for (const d of rep?.devices || []) if (d.status === "active") for (const c of d.failed_checks) failing.set(c, [...(failing.get(c) || []), d]);
-  const q = h("input", { type: "search", placeholder: "Filter by actor, action or detail", "aria-label": "Filter the activity log" });
-  let kind = "";
-  const kinds = [...new Set(events.map((e) => String(e.action).split(".")[0]))].sort();
-  const kindSel = h("select", { "aria-label": "Action type" }, [h("option", { value: "" }, "All actions"), ...kinds.map((k) => h("option", { value: k }, k))]);
-  kindSel.addEventListener("change", () => { kind = kindSel.value; draw(); });
-  const log = h("div", {});
-  const draw = () => { const n = q.value.toLowerCase(); clear(log, table([{ head: "When", cell: (e) => ts(e.at), sort: (e) => e.at }, { head: "Actor", cell: (e) => e.actor, sort: (e) => e.actor }, { head: "Action", cell: (e) => tag(e.action), sort: (e) => e.action }, { head: "Detail", cell: (e) => h("span", { class: "sub" }, e.detail || "") }],
-    events.filter((e) => (!kind || String(e.action).startsWith(kind + ".") || e.action === kind) && (!n || `${e.actor} ${e.action} ${e.detail}`.toLowerCase().includes(n))), { label: "Activity log", empty: "No activity matches.", limit: 200, dense: true })); };
+  const [events, hooks] = await Promise.all([app.can("audit.read") ? app.data.audit() : null, app.can("webhooks.read") ? app.data.webhooks().catch(() => []) : null]);
+  const q = input({ type: "search", placeholder: "Search by person, app or computer", "aria-label": "Search the activity" }), list = h("div", {});
+  const text = (e) => `${SAY[e.action] || e.action} ${e.detail || ""}`;
+  const draw = () => { const n = q.value.trim().toLowerCase(), l = (events || []).filter((e) => !n || `${e.actor} ${e.action} ${text(e)}`.toLowerCase().includes(n)).slice(0, 200);
+    clear(list, l.length ? h("ul", { class: "rows tight" }, l.map((e) => h("li", {}, h("div", { class: "rowlink still", title: e.action }, bad(e.action) ? h("span", { class: "state bad" }) : null, h("span", { class: "row-main" }, h("b", {}, text(e)), h("span", { class: "sub" }, e.actor)), h("span", { class: "sub" }, ts(e.at)))))) : h("p", { class: "muted" }, "Nothing matches.")); };
   q.addEventListener("input", draw); draw();
-
-  const canManageHooks = app.can("webhooks.manage");
-  const whName = h("input", { type: "text", maxlength: 80, placeholder: "SOC SIEM", "aria-label": "Webhook name" });
-  const whUrl = h("input", { type: "url", placeholder: "endpoint.siem.internal/obuntu", "aria-label": "HTTPS endpoint URL" });
-  const whEvents = h("input", { type: "text", value: "*", placeholder: "*, device.*, policy.*", "aria-label": "Events" });
-  const secretOut = h("div", {});
-  const siemCard = app.can("webhooks.read") ? card("SIEM webhooks", { icon: "send", count: hooks.length, flush: true, sub: "Forward signed audit and compliance events over HTTPS (HMAC-SHA256 in X-Obuntu-Signature-256)." },
-    canManageHooks ? h("div", { class: "toolbar inset" }, field("Name", whName), field("HTTPS URL", whUrl), field("Events", whEvents, "comma-separated"), h("span", { class: "spacer" }),
-      btn("Add webhook", async () => {
-        try {
-          const evs = whEvents.value.split(",").map((x) => x.trim()).filter(Boolean);
-          const r = await api("POST", "/v1/webhooks", { name: whName.value.trim(), url: whUrl.value.trim(), events: evs.length ? evs : ["*"] });
-          app.data.invalidate();
-          clear(secretOut, h("div", { class: "pad" }, banner("Copy this HMAC signing secret now; it is shown only once.", "warn"), h("div", { class: "secret" }, h("code", {}, r.secret), copyBtn(r.secret))));
-          toast("Webhook added");
-        } catch (e) { toast(e.message, true); }
-      }, { cls: "primary", icon: "plus" })) : null,
-    secretOut,
-    table([
-      { head: "Name", cell: (w) => w.name || "-" },
-      { head: "Destination", cell: (w) => h("code", { class: "tag wrap" }, w.url) },
-      { head: "Events", cell: (w) => h("span", { class: "tags" }, w.events.map((x) => h("span", { class: "gtag" }, x))) },
-      { head: "Status", cell: (w) => stat(w.enabled ? "Active" : "Paused", w.enabled ? "ok" : "warn") },
-      { head: "Last delivery", cell: (w) => w.last_status == null ? "-" : pill(`HTTP ${w.last_status}`, w.last_status >= 200 && w.last_status < 300 ? "ok" : "bad") },
-      { head: "", cls: "act", cell: (w) => canManageHooks ? h("div", { class: "row tight" },
-        btn("Test", async () => {
-          try { const r = await api("POST", `/v1/webhooks/${w.id}/test`, {}); app.data.invalidate(); toast(r.ok ? `Test delivered (HTTP ${r.status})` : `Receiver returned ${r.status}`, !r.ok); app.refresh(); } catch (e) { toast(e.message, true); }
-        }, { cls: "sm ghost" }),
-        btn(w.enabled ? "Pause" : "Enable", async () => {
-          try { await api("PATCH", `/v1/webhooks/${w.id}`, { enabled: !w.enabled }); app.data.invalidate(); toast(w.enabled ? "Paused" : "Enabled"); app.refresh(); } catch (e) { toast(e.message, true); }
-        }, { cls: "sm ghost" }),
-        btn("Remove", async () => {
-          if (!(await confirmTyped({ title: "Remove this webhook?", body: h("p", {}, w.url), word: "", action: "Remove" }))) return;
-          try { await api("DELETE", `/v1/webhooks/${w.id}`); app.data.invalidate(); toast("Webhook removed"); app.refresh(); } catch (e) { toast(e.message, true); }
-        }, { cls: "sm danger" })) : null }], hooks, { label: "SIEM webhooks", empty: "No SIEM webhooks configured." })) : null;
-
-  return h("div", { class: "stack-y" },
-    h("div", { class: "cols" },
-      card("Service", { icon: "diagnostics", actions: h("span", { class: "row tight" }, dot(health === "ok" ? "ok" : "bad"), h("span", { class: "mono" }, health === "ok" ? "operational" : "unreachable")) }, kv([
-        ["Health", stat(health, health === "ok" ? "ok" : "bad")],
-        ["Signed in as", `${app.session.actor.email || app.session.actor.id} (${app.tenant.role})`], ["Sign-in", h("span", { class: "mono" }, app.session.via)],
-        ["Session ends", h("span", { class: "mono" }, new Date(app.session.expires_at).toLocaleString())], ["Content policy", h("span", { class: "row tight" }, icon("lock"), "Zero-CDN · Strict CSP")]])),
-      rep ? card("Checks failing across the fleet", { icon: "alert", count: failing.size, flush: !!failing.size },
-        table([{ head: "Check", cell: ([id]) => tag(id), sort: ([id]) => id }, { head: "Computers", cell: ([, ds]) => ds.length, num: true, sort: ([, ds]) => ds.length },
-          { head: "Which", cell: ([, ds]) => h("span", { class: "sub" }, ds.slice(0, 6).map((d) => d.hostname).join(", ") + (ds.length > 6 ? ` and ${ds.length - 6} more` : "")) }], [...failing.entries()], { label: "Failing checks", empty: "No failing checks.", dense: true })) : null),
-    siemCard,
-    app.can("audit.read") ? card("Activity log", { icon: "terminal", count: events.length, flush: true, sub: "Every change an administrator makes, and every sign-in." },
-      h("div", { class: "toolbar inset" }, h("div", { class: "search" }, icon("search"), q), kindSel), log) : null);
+  const can = app.can("webhooks.manage"), out = h("div", {});
+  const add = () => { const n = input({ maxlength: 80, required: true, placeholder: "Team chat" }), u = input({ type: "url", required: true, placeholder: "https://" }), ev = select({}, [["deploy.failed,deploy.backup.failed", "Only when something fails"], ["deploy.*", "Everything about apps"], ["device.*,action.*", "Everything about computers"], ["*", "Everything"]]);
+    ask({ title: "Send events to another system", text: "Each event is a signed HTTPS message.", fields: [field("Name", n), field("Address", u), field("What to send", ev)], ok: "Add", onok: async () => { const r = await api("POST", "/v1/webhooks", { name: n.value.trim(), url: u.value.trim(), events: ev.value.split(",") }); app.data.invalidate(); clear(out, h("p", {}, h("b", {}, "Signing secret, only shown now. "), "The receiver checks X-Obuntu-Signature-256 with it (HMAC-SHA256)."), h("div", { class: "cmd" }, h("pre", {}, r.secret), copyBtn(r.secret))); } }); };
+  return h("div", { class: "stack-y wide" }, events ? [q, list] : h("p", { class: "muted" }, "Your role can't see the activity log."),
+    hooks ? h("section", {}, h("div", { class: "row" }, h("h2", { class: "sec-h" }, "Sent to other systems"), h("span", { class: "spacer" }), can ? act("Add", add, { icon: "plus" }) : null), out,
+      hooks.length ? h("ul", { class: "rows" }, hooks.map((w) => h("li", {}, h("div", { class: "rowlink still" }, h("span", { class: "state " + (!w.enabled ? "" : w.last_status == null || w.last_status < 300 ? "ok" : "bad") }), h("span", { class: "row-main" }, h("b", {}, w.name || w.url), h("span", { class: "sub" }, `${w.url} · ${w.events.join(", ")}${w.last_status == null ? "" : ` · last answer ${w.last_status}`}`)),
+        can ? [act("Test", async () => { const r = await api("POST", `/v1/webhooks/${w.id}/test`, {}); toast(r.ok ? "It arrived" : `The receiver answered ${r.status}`, !r.ok); app.data.invalidate(); app.refresh(); }, { cls: "sm" }), act(w.enabled ? "Pause" : "Continue", async () => { await api("PATCH", `/v1/webhooks/${w.id}`, { enabled: !w.enabled }); app.data.invalidate(); app.refresh(); }, { cls: "sm ghost" }), act("Remove", async () => { await api("DELETE", `/v1/webhooks/${w.id}`); app.data.invalidate(); app.refresh(); }, { cls: "sm ghost" })] : null)))) : h("p", { class: "muted" }, "For example a message when a deployment fails.")) : null);
 }

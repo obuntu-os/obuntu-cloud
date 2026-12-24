@@ -8,7 +8,7 @@ State: $OBUNTU_DEPLOYD_STATE (default /var/lib/obuntu-deployd).
     obuntu-deployd join --url https://cloud.example.com --code obj_...
     obuntu-deployd run
 """
-import argparse, base64, io, json, os, pathlib, platform, random, re, shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, json, os, pathlib, platform, random, re, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
 VERSION = "1.0"
@@ -64,6 +64,12 @@ class Cloud:
             h["authorization"] = f"Bearer {self.token}"
         with self.open(urllib.request.Request(self.url + path, json.dumps(body).encode(), h, method="POST"), timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
+
+
+def has_dns():
+    """Containers find each other by name through aardvark-dns, which Ubuntu does not always install."""
+    r = podman("info", "--format", "{{.Host.NetworkBackendInfo.DNS.Path}}", check=False)
+    return r.returncode == 0 and "aardvark" in r.stdout
 
 
 def check_url(url, allow_http):
@@ -168,7 +174,7 @@ class Log:
             self.proc = None
         self.check()
         if code:
-            raise Failed(f"{what} failed. The lines above say why.")
+            raise Failed(f"{what} failed. The log shows why.")
 
 
 # ---------- building an app from its source ----------
@@ -243,7 +249,7 @@ def recipe(src, b, args, log):
                 + (f"RUN {shell(build)}\n" if build else "") + f"CMD {shell('exec ' + start)}\n"), {}
     if has("go.mod"):
         log("Found a Go app")
-        return (f"FROM docker.io/library/golang:1.24-alpine AS build\nWORKDIR /app\nENV CGO_ENABLED=0\n{argl}COPY . .\nRUN {shell(build or 'go build -o /out/app .')}\n"
+        return (f"FROM docker.io/library/golang:1-alpine AS build\nWORKDIR /app\nENV CGO_ENABLED=0 GOTOOLCHAIN=auto\n{argl}COPY . .\nRUN {shell(build or 'go build -o /out/app .')}\n"
                 f"FROM docker.io/library/alpine:3\nRUN apk add --no-cache ca-certificates tzdata\nWORKDIR /app\nCOPY --from=build /app /app\nCOPY --from=build /out/app /usr/local/bin/app\nCMD {shell('exec ' + (start or 'app'))}\n"), {}
     if has("index.html") or (pub and inside(src, pub, "index.html").exists()):
         log("Found a website without a build step")
@@ -388,7 +394,7 @@ class Host:
             if st["Status"] in ("exited", "dead") or n > 2:
                 log("It stopped right after starting. Its last lines:")
                 self.tail(cname, log)
-                raise Failed("The app stopped right after starting. The lines above say why.")
+                raise Failed("The app stopped right after starting. The log shows why.")
             if podman("exec", PROXY, *probe, check=False, timeout=20).returncode == 0:
                 good += 1
                 if good >= 2:
@@ -417,8 +423,8 @@ class Host:
                 log(f"Starting {c['name']}")
                 podman("rm", "-f", "--ignore", new[c["name"]])
                 self.start_one(spec, c, images[c["name"]], new[c["name"]], log)
-                if not c["main"] and len(spec["containers"]) > 1:
-                    stopping.wait(2)
+                if not c["main"] and c.get("port"):      # the next part needs this one, a database for example
+                    self.wait_ready(new[c["name"]], c, log)
             main = next(c for c in spec["containers"] if c["main"])
             self.wait_ready(new[main["name"]], main, log)
             with self.lock:
@@ -474,7 +480,10 @@ class Host:
         finally:
             shutil.rmtree(work, ignore_errors=True)
         self.prune_images(rid)
-        where = [f"{'https' if r['https'] else 'http'}://{r['host']}" for r in spec["routes"]]
+        where = []
+        for r in spec["routes"]:
+            port, usual = (self.cfg.get("https_port", 443), 443) if r["https"] else (self.cfg.get("http_port", 80), 80)
+            where.append(f"{'https' if r['https'] else 'http'}://{r['host']}" + (f":{port}" if port != usual else ""))
         log("Done. It is running" + (f" at {', '.join(where)}" if where else ""))
         return result
 
@@ -524,7 +533,7 @@ class Host:
         tag = f"localhost/obx-{spec['id'][:12]}:{jid[:12]}"
         log("Building. The first time takes longest")
         with Vars({k: c["env"][k] for k in args if k in c["env"]}, "build-arg") as v:
-            log.stream(["podman", "build", "--pull=newer", "--layers", "--format", "docker", "-t", tag, "-f", str(df), *v.args, str(src)], "Building", env=v.env)
+            log.stream(["podman", "build", "--pull=newer", "--layers", "--format", "docker", "--label", f"obuntu.resource={spec['id']}", "-t", tag, "-f", str(df), *v.args, str(src)], "Building", env=v.env)
         result["image"] = tag
         return tag
 
@@ -532,7 +541,7 @@ class Host:
         r = podman("images", "--sort", "created", "--format", "{{.Repository}}:{{.Tag}}", f"localhost/obx-{rid[:12]}", check=False)
         for img in r.stdout.split()[KEEP_IMAGES:]:
             podman("rmi", img, check=False)
-        podman("image", "prune", "-f", check=False, timeout=300)
+        podman("image", "prune", "-f", "--filter", f"label=obuntu.resource={rid}", check=False, timeout=300)   # only ours: others may use this Podman too
 
     def need(self, rid):
         x = self.data.get(rid)
@@ -794,6 +803,8 @@ def main_loop():
         (STATE / d).mkdir(parents=True, exist_ok=True)
     shutil.rmtree(STATE / "builds", ignore_errors=True)
     cfg["podman"] = podman("--version", check=False).stdout.strip().removeprefix("podman version ")
+    if not has_dns():
+        sys.exit("aardvark-dns is missing: sudo apt install aardvark-dns")
     cloud = Cloud(cfg["url"], cfg["token"])
     host = Host(cfg, cloud)
     for s in (signal.SIGTERM, signal.SIGINT):
@@ -806,7 +817,7 @@ def main_loop():
             f = facts(cfg)
             if host.proxy_error:
                 f["proxy_error"] = host.proxy_error
-            r = cloud.post("/v1/agent/poll", {"facts": f, "fresh": fresh, "resources": host.report(), "lanes": [x for x in ("build", "quick") if x not in host.busy]})
+            r = cloud.post("/v1/agent/poll", {"facts": f, "fresh": fresh, "resources": host.report(), "lanes": [x for x in ("build", "data", "quick") if x not in host.busy]})
             fresh, fails = False, 0
             for job in r.get("jobs", []):
                 host.busy[job["lane"]] = t = threading.Thread(target=host.work, args=(job,), daemon=True)
@@ -829,7 +840,9 @@ def join(a):
     if CONFIG.exists() and not a.again:
         sys.exit("This server has already joined. Use --again to join with a new code.")
     if not shutil.which("podman") or not shutil.which("git"):
-        sys.exit("podman and git are needed: sudo apt install podman git")
+        sys.exit("podman and git are needed: sudo apt install podman git aardvark-dns")
+    if not has_dns():
+        sys.exit("aardvark-dns is needed, so that apps can find each other: sudo apt install aardvark-dns")
     cfg = {"url": check_url(a.url, a.allow_http).rstrip("/"), "http_port": a.http_port, "https_port": a.https_port}
     cfg["podman"] = podman("--version").stdout.strip().removeprefix("podman version ")
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)

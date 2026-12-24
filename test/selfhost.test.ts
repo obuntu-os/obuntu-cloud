@@ -39,8 +39,8 @@ test("self-hosted server on loopback: files, headers, directory sign-in, role-ch
     assert.equal(home.status, 200);
     assert.match(home.headers.get("content-type")!, /text\/html/);
     assert.match(home.headers.get("content-security-policy")!, /default-src 'none'; script-src 'self'/);
-    assert.match(await home.text(), /Enterprise Center/);
-    for (const f of ["/assets/app.js", "/assets/app.css", "/assets/views/overview.js", "/assets/fonts/archivo-latin.woff2", "/assets/logo.svg"]) assert.equal((await fetch(url + f)).status, 200, f);
+    assert.match(await home.text(), /Obuntu Cloud/);
+    for (const f of ["/assets/app.js", "/assets/app.css", "/assets/views/home.js", "/assets/fonts/onest-400-700.woff2", "/assets/logo.svg"]) assert.equal((await fetch(url + f)).status, 200, f);
     const jsRes = await fetch(url + "/assets/app.js", { headers: { "accept-encoding": "br, gzip" } });
     assert.match(jsRes.headers.get("content-type")!, /javascript/);
     assert.equal(jsRes.headers.get("content-encoding"), "br");
@@ -49,7 +49,7 @@ test("self-hosted server on loopback: files, headers, directory sign-in, role-ch
     assert.equal((await fetch(url + "/assets/app.js", { headers: { "if-none-match": etag } })).status, 304);
     const gzRes = await fetch(url + "/assets/app.js", { headers: { "accept-encoding": "gzip" } });
     assert.equal(gzRes.headers.get("content-encoding"), "gzip");
-    assert.match((await fetch(url + "/assets/fonts/archivo-latin.woff2")).headers.get("cache-control")!, /immutable/);
+    assert.match((await fetch(url + "/assets/fonts/onest-400-700.woff2")).headers.get("cache-control")!, /immutable/);
     assert.equal((await fetch(url + "/../../etc/passwd")).status, 404);
     assert.equal((await fetch(url + "/assets/%2e%2e/%2e%2e/%2e%2e/etc/passwd")).status, 404);
     assert.equal((await fetch(url + "/healthz")).status, 200);

@@ -40,12 +40,12 @@ export const TEMPLATES: Template[] = [
   { id: "wordpress", label: "WordPress", about: "Website or blog, with its own database", group: "Websites",
     vars: { WORDPRESS_DB_PASSWORD: "{{secret}}" },
     containers: [
-      { name: "db", image: "docker.io/library/mariadb:11", env: { MARIADB_DATABASE: "wordpress", MARIADB_USER: "wordpress", MARIADB_PASSWORD: "{WORDPRESS_DB_PASSWORD}", MARIADB_RANDOM_ROOT_PASSWORD: "1" }, volumes: [{ name: "db", path: "/var/lib/mysql" }] },
+      { name: "db", image: "docker.io/library/mariadb:11", port: 3306, env: { MARIADB_DATABASE: "wordpress", MARIADB_USER: "wordpress", MARIADB_PASSWORD: "{WORDPRESS_DB_PASSWORD}", MARIADB_RANDOM_ROOT_PASSWORD: "1" }, volumes: [{ name: "db", path: "/var/lib/mysql" }] },
       { name: "web", main: true, image: "docker.io/library/wordpress:6-apache", port: 80, env: { WORDPRESS_DB_HOST: "{host}-db", WORDPRESS_DB_NAME: "wordpress", WORDPRESS_DB_USER: "wordpress" }, volumes: [{ name: "site", path: "/var/www/html" }] }] },
   { id: "umami", label: "Umami", about: "Visitor statistics without cookies", group: "Websites",
     vars: { APP_SECRET: "{{secret}}", DB_PASSWORD: "{{secret}}" },
     containers: [
-      { name: "db", image: "docker.io/library/postgres:17-alpine", env: { POSTGRES_USER: "umami", POSTGRES_DB: "umami", POSTGRES_PASSWORD: "{DB_PASSWORD}" }, volumes: [{ name: "db", path: "/var/lib/postgresql/data" }] },
+      { name: "db", image: "docker.io/library/postgres:17-alpine", port: 5432, env: { POSTGRES_USER: "umami", POSTGRES_DB: "umami", POSTGRES_PASSWORD: "{DB_PASSWORD}" }, volumes: [{ name: "db", path: "/var/lib/postgresql/data" }] },
       { name: "web", main: true, image: "ghcr.io/umami-software/umami:postgresql-latest", port: 3000, env: { DATABASE_URL: "postgresql://umami:{DB_PASSWORD}@{host}-db:5432/umami" } }] },
   { id: "n8n", label: "n8n", about: "Connects apps and automates steps between them", group: "Automation",
     vars: { N8N_ENCRYPTION_KEY: "{{secret}}", WEBHOOK_URL: "{{url}}", N8N_SECURE_COOKIE: "false" },

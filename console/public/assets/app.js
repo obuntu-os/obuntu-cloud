@@ -1,32 +1,36 @@
-// Obuntu Enterprise Center (web): shell, sign-in, routing. No framework, no external requests.
-import { h, clear, banner, field, icon, dot } from "./dom.js";
-import { boot, directoryLogin, passwordLogin, signupCompany, acceptInvite, logout, setTenant } from "./api.js";
+// Obuntu Cloud console: shell, sign-in, routing. No framework, no external requests.
+import { h, clear, banner, field, icon } from "./dom.js";
+import { api, boot, directoryLogin, passwordLogin, signupCompany, acceptInvite, logout, setTenant } from "./api.js";
 import { makeData } from "./data.js";
 
 export const NAV = [
-  ["overview", "Overview", () => import("./views/overview.js")],
-  ["devices", "Devices & inventory", () => import("./views/devices.js")],
-  ["users", "Users & groups", () => import("./views/users.js")],
-  ["join", "Join / Leave", () => import("./views/join.js")],
-  ["policy", "Policy & permissions", () => import("./views/policy.js")],
-  ["network", "Network & access", () => import("./views/network.js")],
-  ["apps", "Apps", () => import("./views/apps.js")],
+  ["home", "Home", () => import("./views/home.js")],
+  ["projects", "Projects", () => import("./views/projects.js")],
+  ["servers", "Servers", () => import("./views/servers.js")],
+  ["devices", "Computers", () => import("./views/devices.js")],
+  ["policy", "Rules", () => import("./views/policy.js")],
   ["updates", "Updates", () => import("./views/updates.js")],
-  ["diagnostics", "Diagnostics", () => import("./views/diagnostics.js")],
-  ["compliance", "Compliance", () => import("./views/compliance.js")],
-  ["support", "Remote support", () => import("./views/support.js")],
-  ["platform", "Platform admin", () => import("./views/platform.js?v=5")],
+  ["compliance", "Security report", () => import("./views/compliance.js")],
+  ["support", "Lock or wipe", () => import("./views/support.js")],
+  ["users", "People", () => import("./views/users.js")],
+  ["diagnostics", "Activity", () => import("./views/diagnostics.js")],
+  ["platform", "All organisations", () => import("./views/platform.js?v=5")],
 ];
-/** Navigation categories, in rail order. Every NAV id appears exactly once. */
+/** Pages without a menu entry of their own: [id, menu entry it belongs to, loader]. */
+export const HIDDEN = [
+  ["new", "projects", () => import("./views/create.js")],
+  ["app", "projects", () => import("./views/resource.js")],
+  ["join", "devices", () => import("./views/join.js")],
+];
+/** Menu groups in order. Every NAV id appears exactly once. */
 export const GROUPS = [
-  ["Overview", ["overview"]],
-  ["Directory & endpoints", ["devices", "users", "join"]],
-  ["Policy & governance", ["policy", "network", "apps"]],
-  ["Security & operations", ["updates", "compliance", "diagnostics", "support"]],
+  ["", ["home", "projects", "servers"]],
+  ["Computers", ["devices", "policy", "updates", "compliance", "support"]],
+  ["Organisation", ["users", "diagnostics"]],
   ["Platform", ["platform"]],
 ];
 const groupOf = (id) => (GROUPS.find(([, ids]) => ids.includes(id)) || GROUPS[0])[0];
-const navItem = (id) => NAV.find((n) => n[0] === id);
+const navItem = (id) => { const x = HIDDEN.find((n) => n[0] === id); return x ? [NAV.find((n) => n[0] === x[1])[0], NAV.find((n) => n[0] === x[1])[1], x[2]] : NAV.find((n) => n[0] === id); };
 
 const root = document.getElementById("app");
 let drawNow = null, openPalette = null;
@@ -77,7 +81,7 @@ function signin(login, note) {
   const sBtn = h("button", { type: "submit", class: "primary block" }, "Create company workspace", icon("arrow"));
   const signupForm = h("form", { onsubmit: async (e) => {
     e.preventDefault(); clear(err); sBtn.disabled = true;
-    try { await signupCompany({ company: co.value.trim(), email: sem.value.trim(), password: spw.value, jurisdiction: jur.value }); spw.value = ""; location.hash = "#/overview"; start(); }
+    try { await signupCompany({ company: co.value.trim(), email: sem.value.trim(), password: spw.value, jurisdiction: jur.value }); spw.value = ""; location.hash = "#/home"; start(); }
     catch (x) { spw.value = ""; clear(err, banner(x.message || "Could not create workspace.", "bad")); }
     finally { sBtn.disabled = false; }
   } }, field("Company name", co), field("Work e-mail", sem), field("Password", spw, "10+ characters"), field("Data residency", jur), sBtn);
@@ -86,7 +90,7 @@ function signin(login, note) {
   const invBtn = h("button", { type: "submit", class: "primary block" }, "Accept invitation", icon("arrow"));
   const invForm = invMatch ? h("form", { onsubmit: async (e) => {
     e.preventDefault(); clear(err); invBtn.disabled = true;
-    try { await acceptInvite({ token: invMatch[1], password: invPw.value }); invPw.value = ""; location.hash = "#/overview"; start(); }
+    try { await acceptInvite({ token: invMatch[1], password: invPw.value }); invPw.value = ""; location.hash = "#/home"; start(); }
     catch (x) { invPw.value = ""; clear(err, banner(x.message || "Invitation could not be accepted.", "bad")); }
     finally { invBtn.disabled = false; }
   } }, field("Password", invPw, "New accounts: at least 10 characters. Existing accounts: enter your current password."), invBtn) : null;
@@ -115,29 +119,15 @@ function signin(login, note) {
     })) : null;
   drawBody();
 
-  const realm = dir ? dir.realm : login.oidc ? login.oidc.name : login.saas_mode ? "Obuntu Cloud" : null;
-  const CAPS = [
-    ["users", "Directory & single sign-on", "Active Directory realms, OIDC, or built-in company accounts"],
-    ["sign", "Signed policy enforcement", "Ed25519 minisign bundles, verified on every computer"],
-    ["compliance", "Posture telemetry", "Security checks and update state, not personal content"],
-    ["archive", "Cyber Essentials Plus evidence", "Signed, retention-locked snapshots for assessors"],
-  ];
   clear(root, h("main", { id: "main", class: "auth" },
-    h("section", { class: "auth-art", "aria-label": "About the Enterprise Center" },
-      brand("Enterprise Center"),
-      h("div", { class: "auth-pitch" },
-        h("p", { class: "eyebrow" }, "Directory · Endpoints · Evidence"),
-        h("h1", {}, "One console for every Obuntu computer your organisation runs."),
-        h("ul", { class: "auth-caps" }, CAPS.map(([ic, t, d]) => h("li", {}, h("span", { class: "auth-ic" }, icon(ic)), h("div", {}, h("b", {}, t), h("span", {}, d)))))),
-      h("div", { class: "auth-foot" }, h("span", { class: "chip" }, dot("ok"), location.host || "this server"), h("span", { class: "chip" }, icon("lock"), "Zero-CDN · Strict CSP"))),
     h("section", { class: "auth-panel" },
       h("div", { class: "auth-card" },
-        h("div", { class: "auth-head" }, realm ? h("span", { class: "realm" }, icon(dir ? "org" : "link"), realm) : null,
-          h("h2", {}, invMatch ? "Accept invitation" : "Sign in"), h("p", { class: "muted" }, invMatch ? "Join your organisation's Obuntu Enterprise Center." : (login.signup ? "Use your organisation account or create a new company workspace." : "Sign in with your organisation account. Public sign-up is coming soon — new workspaces are invite-link only."))),
+        brand("Cloud"),
+        h("h1", {}, invMatch ? "Choose your password" : "Sign in"),
+        h("p", { class: "muted" }, invMatch ? "Then you're in." : login.signup ? "Or make an account for your organisation." : "Ask your administrator for an invitation if you don't have an account."),
         note ? banner(note, "bad") : null,
         modeTabs,
-        body),
-      h("p", { class: "auth-legal" }, "Sessions use an HttpOnly cookie. Every sign-in is written to the audit log."))));
+        body))));
 }
 
 async function start() {
@@ -146,7 +136,25 @@ async function start() {
   if (s.login) return signin(s.login, new URLSearchParams(location.search).get("error") ? "Sign-in was refused." : null);
   let pending = [];
   const app = { session: s, data: makeData(), tenant: null, go: (r) => { location.hash = "#/" + r; }, refresh: () => draw(),
-    can: (c) => !!app.tenant?.caps?.[c], actions: (...k) => { pending = k; } };
+    can: (c) => !!app.tenant?.caps?.[c], actions: (...k) => { pending = k; },
+    /** Title, line below it, way back and state of the page now being drawn; call again to change them. */
+    head: (o) => { headNow = { ...headNow, ...o }; drawHead?.(); },
+    /** Run fn every ms while this page is open and visible. It stops when fn returns false. */
+    live: (fn, ms) => {
+      const mine = seq; let first = ms < 2000, fails = 0;
+      const step = async () => {
+        if (mine !== seq) return;
+        if (!document.hidden || first) {
+          first = false;
+          try { if ((await fn()) === false) return; fails = 0; }
+          catch (e) { if (e.status === 401) { if (mine === seq) start(); return; } if (e.status === 404 || e.status === 403) return; fails++; }
+        }
+        if (mine === seq) timers.add(setTimeout(step, ms * Math.min(8, 1 + fails)));
+      };
+      timers.add(setTimeout(step, first ? 0 : ms));
+    } };
+  let headNow = {}, drawHead = null, seq = 0;
+  const timers = new Set();
   const pick = (id) => { const m = s.memberships.find((x) => x.tenant_id === id) || s.memberships[0]; app.tenant = { ...m }; setTenant(m.tenant_id); app.data.invalidate(); };
   pick(s.memberships[0].tenant_id);
   const main = h("main", { id: "main", class: "main", tabindex: "-1" });
@@ -157,58 +165,62 @@ async function start() {
 
   openPalette = () => palette(app);
 
+  const themeSeg = () => h("div", { class: "seg theme", role: "group", "aria-label": "Colours" }, THEMES.map(([t, label, ic]) =>
+    h("button", { type: "button", class: "ic-only", "aria-pressed": String(t === theme()), "aria-label": `Colours: ${label}`, title: label, onclick: () => { applyTheme(t); chrome(); } }, icon(ic))));
+  if (app.can("devices.read")) app.data.devices().then((d) => { app.fleet = d.length; chrome(); }, () => {});
   function chrome() {
-    const route = (location.hash.replace(/^#\/?/, "").split("?")[0] || "overview").split("/");
+    const route = (location.hash.replace(/^#\/?/, "").split("?")[0] || "home").split("/");
     const cur = navItem(route[0]) || NAV[0];
     clear(side,
-      h("div", { class: "side-head" }, h("a", { class: "brand", href: "#/overview" }, brand("Enterprise Center")),
-        h("div", { class: "org-badge" }, icon("org"), h("span", { class: "org-n" }, app.tenant.name || "Organisation"), h("span", { class: "org-r" }, app.tenant.role))),
-      h("div", { class: "side-nav" }, GROUPS.filter(([cat]) => cat !== "Platform" || s.actor.platform_admin).map(([cat, ids]) => [
-        h("div", { class: "nav-cat" }, cat),
-        h("ul", { class: "nav-group" }, ids.map((id) => { const [, label] = navItem(id); return h("li", {},
+      h("div", { class: "side-head" }, h("a", { class: "brand", href: "#/home" }, brand("Cloud"))),
+      h("div", { class: "side-nav" }, GROUPS.filter(([cat]) => cat !== "Platform" || s.actor.platform_admin && s.server?.saas_mode).map(([cat, ids]) => [
+        cat ? h("div", { class: "nav-cat" }, cat) : null,
+        h("ul", { class: "nav-group" }, ids.filter((id) => cat !== "Computers" || id === "devices" || id === cur[0] || app.fleet !== 0).map((id) => { const [, label] = navItem(id); return h("li", {},
           h("a", { href: "#/" + id, "aria-current": id === cur[0] ? "page" : null, onclick: () => side.classList.remove("open") }, icon(id), h("span", {}, label))); })),
       ])),
-      h("div", { class: "side-foot" }, h("span", { class: "chip" }, dot("ok"), s.via === "directory" ? `Directory · ${s.server?.realm || "realm"}` : "Single sign-on"),
-        h("span", { class: "chip" }, icon("lock"), "Zero-CDN · Strict CSP")));
+      h("div", { class: "side-foot" }, h("div", { class: "me" }, h("b", {}, app.tenant.name || "Organisation"), h("span", { class: "sub" }, `${who} · ${app.tenant.role}`)),
+        h("div", { class: "row" }, themeSeg(), h("span", { class: "spacer" }), h("button", { type: "button", class: "ghost sm", onclick: async () => { try { await logout(); } catch { /* cookie is cleared by the server anyway */ } location.hash = ""; seq++; start(); } }, "Sign out"))));
     const orgs = s.memberships.length > 1 ? h("select", { class: "org-sel", "aria-label": "Organisation", onchange: (e) => { pick(e.target.value); draw(); } },
       s.memberships.map((m) => h("option", { value: m.tenant_id, selected: m.tenant_id === app.tenant.tenant_id }, m.name || m.tenant_id))) : null;
-    const themes = h("div", { class: "seg theme", role: "group", "aria-label": "Colour theme" }, THEMES.map(([t, label, ic]) =>
-      h("button", { type: "button", class: "ic-only", "aria-pressed": String(t === theme()), "aria-label": `Theme: ${label}`, title: `Theme: ${label}`, onclick: () => { applyTheme(t); chrome(); } }, icon(ic))));
     clear(top,
       h("button", { type: "button", class: "ghost ic-only menu-btn", "aria-controls": "side", "aria-label": "Menu", onclick: () => side.classList.toggle("open") }, icon("menu")),
-      h("ol", { class: "crumbs", "aria-label": "Breadcrumb" }, h("li", {}, app.tenant.name || "Organisation"), groupOf(cur[0]) !== cur[1] ? h("li", {}, groupOf(cur[0])) : null, h("li", { "aria-current": "page" }, cur[1])),
-      h("button", { type: "button", class: "jump", "aria-label": "Jump to a section or computer", onclick: () => openPalette?.() }, icon("search"), h("span", {}, "Jump to…"), h("kbd", {}, "Ctrl K")),
-      h("div", { class: "top-r" }, orgs,
-        h("span", { class: "who", title: "Signed in as" }, h("span", { class: "avatar", "aria-hidden": "true" }, (who || "?").slice(0, 1).toUpperCase()),
-          h("span", { class: "who-t" }, `${who} · ${s.actor.platform_admin ? "super-admin" : app.tenant.role}`)),
-        themes,
-        h("button", { type: "button", class: "ghost", "aria-label": "Refresh data", onclick: () => { app.data.invalidate(); draw(); } }, icon("refresh"), h("span", { class: "btn-l" }, "Refresh")),
-        h("button", { type: "button", class: "ghost", onclick: async () => { try { await logout(); } catch { /* cookie is cleared by the server anyway */ } location.hash = ""; start(); } }, icon("signout"), h("span", { class: "btn-l" }, "Sign out"))));
+      h("button", { type: "button", class: "jump", "aria-label": "Search apps, computers and pages", onclick: () => openPalette?.() }, icon("search"), h("span", {}, "Search"), h("kbd", {}, "Ctrl K")),
+      h("div", { class: "top-r" }, orgs));
     return { cur, route };
   }
 
-  let seq = 0;
   async function draw() {
     const n = ++seq;
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
     const { cur, route } = chrome();
-    document.querySelectorAll?.("dialog.drawer, dialog.palette").forEach((x) => { x.close?.(); x.remove?.(); });
-    document.title = `${cur[1]} · Obuntu Enterprise Center`;
-    clear(main, h("div", { class: "loading", role: "status" }, h("span", { class: "spin", "aria-hidden": "true" }), "Loading…"));
+    document.querySelectorAll?.("dialog").forEach((x) => { x.close?.(); x.remove?.(); });
+    drawHead = null; headNow = {}; pending = [];
+    main.className = "main busy";                                     // the old page stays until the new one is ready
+    const slow = setTimeout(() => { if (n === seq) clear(main, h("div", { class: "loading", role: "status" }, h("span", { class: "spin", "aria-hidden": "true" }), "Loading…")); }, main.textContent ? 700 : 100);
     try {
       const mod = await cur[2]();
       if (!app.tenant.rings) { const t = await app.data.tenant(); app.tenant.rings = t.rings; }
-      pending = [];
-      const el = await mod.view(app, route[1]);
       if (n !== seq) return;
-      clear(main, h("header", { class: "ph" }, h("div", { class: "ph-t" }, h("span", { class: "ph-ic" }, icon(cur[0])), h("div", {}, h("h1", {}, mod.title), mod.subtitle ? h("p", {}, mod.subtitle) : null)),
-        pending.length ? h("div", { class: "ph-a" }, pending) : null), h("div", { class: "page" }, el));
-      document.activeElement?.blur?.();
+      const el = await mod.view(app, ...route.slice(1).filter(Boolean));
+      if (n !== seq) return;
+      const head = h("header", { class: "ph" }), acts = pending;
+      drawHead = () => {
+        const t = headNow.title || mod.title, sub = headNow.sub !== undefined ? headNow.sub : headNow.title ? null : mod.subtitle;
+        document.title = `${t} · Obuntu Cloud`;
+        clear(head, h("div", { class: "ph-t" }, headNow.back ? h("a", { class: "back", href: "#/" + headNow.back[0] }, icon("back"), headNow.back[1]) : null,
+          h("div", { class: "row" }, h("h1", {}, t), headNow.state || null), sub ? h("p", {}, sub) : null), acts.length ? h("div", { class: "ph-a" }, acts) : null);
+      };
+      drawHead();
+      clear(main, head, h("div", { class: "page" }, el));
+      if (last !== location.hash) { last = location.hash; globalThis.scrollTo?.(0, 0); }
     } catch (e) {
       if (n !== seq) return;
       if (e.status === 401) return start();
       clear(main, h("header", { class: "ph" }, h("div", { class: "ph-t" }, h("h1", {}, cur[1]))), h("div", { class: "page" }, banner(e.message || "Something went wrong.", "bad")));
-    }
+    } finally { clearTimeout(slow); if (n === seq) main.className = "main"; }
   }
+  let last = "";
   clear(root, h("a", { class: "skip", href: "#main" }, "Skip to content"), h("div", { class: "shell" }, side, scrim, h("div", { class: "work" }, top, main)));
   drawNow = draw;
   draw();
@@ -217,17 +229,19 @@ async function start() {
 /** Ctrl+K / "/" palette: sections, policy tabs and computers by name. */
 async function palette(app) {
   if (document.querySelectorAll?.("dialog.palette").length) return;
-  const q = h("input", { type: "search", placeholder: "Jump to a section or computer…", "aria-label": "Search sections and computers", autocomplete: "off", spellcheck: "false" });
+  const q = h("input", { type: "search", placeholder: "Search apps, computers and pages", "aria-label": "Search apps, computers and pages", autocomplete: "off", spellcheck: "false" });
   const list = h("ul", { class: "pal-list", role: "listbox", "aria-label": "Results" });
   const dlg = h("dialog", { class: "palette", "aria-label": "Jump to" }, h("div", { class: "pal-in" }, icon("search"), q, h("kbd", {}, "Esc")), list);
   const close = () => { dlg.close?.(); dlg.remove?.(); };
   dlg.addEventListener("cancel", close);
   dlg.addEventListener("click", (e) => { if (e.target === dlg) close(); });
   const items = [
-    ...NAV.map(([id, label]) => ({ label, hint: groupOf(id), icon: id, go: id })),
-    { label: "Permissions per group", hint: "Policy & governance", icon: "policy", go: "policy/groups" },
-    { label: "Published policies", hint: "Policy & governance", icon: "policy", go: "policy/history" },
+    ...NAV.map(([id, label]) => ({ label, hint: groupOf(id) || "Page", icon: id, go: id })),
+    { label: "Add a computer", hint: "Computers", icon: "join", go: "join" },
+    { label: "Permissions per group", hint: "Rules", icon: "policy", go: "policy/groups" },
+    { label: "Published policies", hint: "Rules", icon: "policy", go: "policy/history" },
   ];
+  if (!app.session.actor.platform_admin || !app.session.server?.saas_mode) items.splice(items.findIndex((x) => x.go === "platform"), 1);
   let devs = [], sel = 0, shown = [];
   const draw = () => {
     const n = q.value.trim().toLowerCase();
@@ -246,9 +260,18 @@ async function palette(app) {
   document.body.appendChild(dlg);
   (dlg.showModal ? dlg.showModal() : dlg.setAttribute("open", ""));
   q.focus?.();
+  if (app.can("deploy.read")) {
+    try {
+      const d = await api("GET", "/v1/deploy");
+      devs = [...d.resources.map((r) => ({ label: r.name, hint: d.projects.find((p) => p.id === r.project_id)?.name || "App", icon: "apps", go: "app/" + r.id })),
+        ...d.projects.map((p) => ({ label: p.name, hint: "Project", icon: "projects", go: "projects/" + p.id })), ...d.servers.map((x) => ({ label: x.name, hint: "Server", icon: "servers", go: "servers/" + x.id }))];
+      draw();
+    } catch { /* pages still work */ }
+  }
   if (app.can("devices.read")) {
     try {
-      devs = (await app.data.devices()).map((d) => ({ label: d.hostname, hint: `${d.status === "active" ? "Computer" : "Removed"} · ${d.ring}`, icon: "devices", go: "devices/" + d.id }));
+      const more = (await app.data.devices()).map((d) => ({ label: d.hostname, hint: `${d.status === "active" ? "Computer" : "Removed"} · ${d.ring}`, icon: "devices", go: "devices/" + d.id }));
+      devs = [...devs, ...more];
       draw();
     } catch { /* sections still work */ }
   }

@@ -5,7 +5,7 @@ const TRI = [["", "Not set"], ["true", "On"], ["false", "Off"]];
 
 export function buildEditor(sections, initial = {}) {
   const parts = [];
-  const nav = h("ul", { class: "studio-nav", "aria-label": "Policy sections" });
+  const nav = h("ul", { class: "studio-nav", "aria-label": "Policy parts" });
   const panes = h("div", { class: "studio-panes" });
   const first = sections.find((s) => initial[s.id] !== undefined) || sections[0];
   let selected = first?.id;
@@ -23,7 +23,7 @@ export function buildEditor(sections, initial = {}) {
     incl.addEventListener("change", drawNav);
     const pane = h("section", { class: "pane", hidden: sec.id !== selected, "aria-label": sec.label },
       h("header", { class: "pane-h" }, h("div", {}, h("h3", {}, sec.label), h("p", { class: "hint" }, sec.hint)),
-        h("label", { class: "switch inline" }, incl, h("span", { class: "switch-t" }, h("span", {}, "Include in this policy")))),
+        h("label", { class: "switch inline" }, incl, h("span", { class: "switch-t" }, h("span", {}, "Include")))),
       body);
     panes.append(pane);
     parts.push({ sec, incl, inputs, pane });

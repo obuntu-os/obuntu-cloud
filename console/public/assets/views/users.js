@@ -1,176 +1,47 @@
-import { h, field, table, pill, stat, ts, toast, confirmTyped, banner, clear, groupsOf, card, icon, btn, copyBtn, download } from "../dom.js";
+import { h, field, table, ts, toast, clear, groupsOf, plural, copyBtn, download } from "../dom.js";
 import { api } from "../api.js";
-export const title = "Users & groups";
-export const subtitle = "Console administrators, directory and SCIM groups, and automated provisioning.";
-const ROLES = [["owner", "Owner", "Everything, including who the administrators are"], ["admin", "Administrator", "Devices and policy; not administrators"],
-  ["helpdesk", "Help desk", "Look at computers, hand out join codes, lock a screen"], ["auditor", "Auditor", "Read-only, including the audit log"]];
-const norm = (r) => (r === "viewer" ? "auditor" : r);
-const roleName = (r) => (ROLES.find((x) => x[0] === norm(r)) || [r, r])[1];
+import { act, ask, input, select, glyph } from "./deploy-ui.js";
+export const title = "People";
+const ROLES = [["owner", "Owner", "Everything, including who has access"], ["admin", "Administrator", "Apps, servers, computers and rules"], ["helpdesk", "Help desk", "Restart and deploy apps, add computers, lock a screen"], ["auditor", "Viewer", "Look at everything, change nothing"]];
+const norm = (r) => (r === "viewer" ? "auditor" : r), roleOf = (r) => ROLES.find((x) => x[0] === norm(r)) || [r, r, ""];
+const secret = (t) => h("div", { class: "cmd" }, h("pre", {}, t), copyBtn(t));
 
 export async function view(app) {
-  const manage = app.can("admins.manage");
-  const [devs, syncedGroups, admins, tokens, invites, plan, platform] = await Promise.all([
-    app.can("devices.read") ? app.data.devices() : [],
-    app.can("devices.read") ? app.data.groups().catch(() => null) : null,
-    app.can("admins.read") ? app.data.admins().catch(() => []) : [],
-    manage ? app.data.scimTokens().catch(() => []) : [],
-    manage ? app.data.invites().catch(() => []) : [],
-    app.can("tenant.read") ? app.data.plan().catch(() => null) : null,
-    app.session.actor?.platform_admin ? api("GET", "/v1/platform/tenants").catch(() => null) : null,
-  ]);
-  const groupRows = syncedGroups ?? [...groupsOf(devs.filter((d) => d.status === "active")).entries()].map(([name, ds]) => ({
-    name, display_name: name, source: "devices", mapped_role: null, devices: ds.map((d) => d.hostname),
-  }));
-
-  // role matrix strip
-  const strip = h("div", { class: "roles" }, ROLES.map(([r, t, d]) => {
-    const n = admins.filter((a) => norm(a.role) === r).length;
-    return h("div", { class: "role-c" + (norm(app.tenant.role) === r ? " me" : "") },
-      h("div", { class: "role-h" }, h("span", { class: "role-b r-" + r }, t), app.can("admins.read") ? h("span", { class: "role-n" }, String(n)) : null),
-      h("p", {}, d), norm(app.tenant.role) === r ? h("span", { class: "sub" }, "Your role") : null);
-  }));
-
-  // administrators
-  const email = h("input", { type: "email", placeholder: "name@example.com", "aria-label": "E-mail" });
-  const role = h("select", { "aria-label": "Role" }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === "admin" }, t)));
-  const adminsCard = app.can("admins.read") ? card("Administrator seats", { icon: "users", count: admins.length, flush: true,
-    sub: manage ? "Invites bind to the person's first sign-in." : "Only an owner can change administrators." },
-    manage ? h("div", { class: "toolbar inset" }, h("div", { class: "search" }, icon("plus"), email), role,
-      btn("Invite", async () => {
-        try { await api("POST", "/v1/admins", { email: email.value.trim(), role: role.value }); app.data.invalidate(); toast("Invited"); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "primary" })) : null,
-    table([{ head: "Administrator", cell: (a) => h("div", { class: "host-c" }, h("span", { class: "avatar sm", "aria-hidden": "true" }, String(a.email || a.sub || a.id || "?").slice(0, 1).toUpperCase()),
-        h("div", {}, h("span", {}, a.email || a.sub || a.id), a.scim_managed ? h("span", { class: "sub" }, " · SCIM managed") : null)), sort: (a) => a.email || a.sub || "" },
-      { head: "Role", cell: (a) => manage && a.id ? roleSel(app, a) : h("span", { class: "role-b r-" + norm(a.role) }, roleName(a.role)), sort: (a) => norm(a.role) },
-      { head: "Source", cell: (a) => a.scim_managed ? pill("SCIM", "info") : pill("Console") },
-      { head: "", cls: "act", cell: (a) => manage && a.id ? btn("Remove", async () => {
-        if (!(await confirmTyped({ title: "Remove this administrator?", body: h("p", {}, a.email || a.sub), word: "", action: "Remove" }))) return;
-        try { await api("DELETE", `/v1/admins/${a.id}`); app.data.invalidate(); toast("Removed"); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "danger sm" }) : null }], admins, { label: "Administrators", empty: "No administrators listed." })) : null;
-
-  // SCIM provisioning
-  const scimUrl = `${app.session.server.origin}/scim/v2`;
-  const tokLabel = h("input", { type: "text", maxlength: 80, placeholder: "Entra ID / Okta SCIM", "aria-label": "SCIM connector label" });
-  const tokDays = h("input", { type: "number", min: 1, max: 730, value: 365, "aria-label": "Token lifetime in days" });
-  const tokOut = h("div", {});
-  const scimCard = manage ? card("SCIM 2.0 provisioning", { icon: "link", sub: "Synchronise policy groups and administrator seats from your identity provider." },
-    h("div", { class: "endpoint" }, h("span", { class: "lbl" }, "Base URL"), h("code", { class: "mono" }, scimUrl), copyBtn(scimUrl)),
-    h("div", { class: "form-row" }, field("Connector label", tokLabel), field("Valid for (days)", tokDays),
-      h("div", { class: "f end" }, btn("Create bearer token", async () => {
-        try {
-          const r = await api("POST", "/v1/scim/tokens", { label: tokLabel.value.trim(), ttl_days: Number(tokDays.value) });
-          app.data.invalidate();
-          clear(tokOut, banner("Copy this bearer token now; it is shown once.", "warn"), h("div", { class: "secret" }, h("code", {}, r.token), copyBtn(r.token)));
-          toast("SCIM token created");
-        } catch (e) { toast(e.message, true); }
-      }, { cls: "primary", icon: "key" }))),
-    tokOut,
-    h("div", { class: "card-sub" }, table([
-      { head: "Token", cell: (t) => h("span", {}, t.label || "Unlabelled") },
-      { head: "Last used", cell: (t) => t.last_used_at ? ts(t.last_used_at) : h("span", { class: "sub" }, "Never") },
-      { head: "Expires", cell: (t) => h("span", { class: "mono" }, new Date(t.expires_at).toLocaleDateString()) },
-      { head: "State", cell: (t) => stat(t.expired ? "Expired" : "Active", t.expired ? "bad" : "ok") },
-      { head: "", cls: "act", cell: (t) => btn("Revoke", async () => {
-        if (!(await confirmTyped({ title: "Revoke this SCIM token?", body: h("p", {}, t.label || t.id), word: "", action: "Revoke" }))) return;
-        try { await api("DELETE", `/v1/scim/tokens/${t.id}`); app.data.invalidate(); toast("SCIM token revoked"); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "danger sm" }) }], tokens, { label: "SCIM tokens", empty: "No SCIM tokens created yet." }))) : null;
-
-  const groupsCard = card("Directory & SCIM groups", { icon: "layers", count: groupRows.length, flush: !!groupRows.length, sub: "Groups target policy; assign them on computers or sync them over SCIM 2.0." },
-    table([
-      { head: "Group", cell: (g) => h("span", { class: "gname" }, h("strong", {}, g.name), g.display_name && g.display_name !== g.name ? h("span", { class: "sub" }, g.display_name) : null), sort: (g) => g.name },
-      { head: "Source", cell: (g) => g.source !== "devices" ? pill("SCIM", "info") : pill("Computers") },
-      { head: "Console role", cell: (g) => g.mapped_role ? h("span", { class: "role-b r-" + norm(g.mapped_role) }, roleName(g.mapped_role)) : h("span", { class: "sub" }, "none") },
-      { head: "Computers", num: true, cell: (g) => g.devices.length, sort: (g) => g.devices.length },
-      { head: "Members", cell: (g) => g.devices.length ? h("span", { class: "sub" }, g.devices.slice(0, 6).join(", ") + (g.devices.length > 6 ? ` and ${g.devices.length - 6} more` : "")) : h("span", { class: "sub" }, "-") },
-      { head: "", cls: "act", cell: () => app.can("policy.read") ? h("a", { class: "btn sm ghost", href: "#/policy/groups" }, "Permissions", icon("chevron")) : null }],
-    groupRows, { label: "Groups", empty: "No groups yet. Add computers to a group from Devices & inventory or sync groups over SCIM 2.0." }));
-
-  // Team invitations (one-time onboarding links for built-in accounts)
-  const invEmail = h("input", { type: "email", placeholder: "teammate@company.com", "aria-label": "Invite e-mail" });
-  const invRole = h("select", { "aria-label": "Invite role" }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === "admin" }, t)));
-  const invOut = h("div", {});
-  const invitesCard = manage ? card("Team invite links", { icon: "plus", count: invites.filter((i) => !i.accepted_at && !i.expired).length,
-    sub: "Generate a one-time onboarding link so teammates can create an account and join this organisation without an external IdP." },
-    h("div", { class: "form-row" }, field("Teammate e-mail", invEmail), field("Role", invRole),
-      h("div", { class: "f end" }, btn("Create invite link", async () => {
-        try {
-          const r = await api("POST", "/v1/invites", { email: invEmail.value.trim(), role: invRole.value });
-          app.data.invalidate();
-          const link = `${app.session.server.origin}/#/invite/${r.token}`;
-          clear(invOut, banner("Share this one-time link with the invitee; it is shown once.", "warn"),
-            h("div", { class: "secret" }, h("code", {}, link), copyBtn(link)));
-          toast("Invite link created");
-        } catch (e) { toast(e.message, true); }
-      }, { cls: "primary", icon: "link" }))),
-    invOut,
-    h("div", { class: "card-sub" }, table([
-      { head: "E-mail", cell: (i) => i.email },
-      { head: "Role", cell: (i) => h("span", { class: "role-b r-" + norm(i.role) }, roleName(i.role)) },
-      { head: "State", cell: (i) => i.accepted_at ? stat("Accepted", "ok") : i.expired ? stat("Expired", "bad") : stat("Pending", "warn") },
-      { head: "Expires", cell: (i) => h("span", { class: "mono" }, new Date(i.expires_at).toLocaleDateString()) },
-      { head: "", cls: "act", cell: (i) => !i.accepted_at ? btn("Revoke", async () => {
-        try { await api("DELETE", `/v1/invites/${i.id}`); app.data.invalidate(); toast("Invite revoked"); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "danger sm" }) : null }], invites, { label: "Team invites", empty: "No invite links created yet." }))) : null;
-
-  // SaaS Plan, usage metering (first 5 devices free), and BYO-server/AD management info (hidden in self-hosted mode)
-  const planSel = plan?.saas_mode ? h("select", { "aria-label": "Plan" },
-    (plan.available_plans || []).map((p) => h("option", { value: p.id, selected: p.id === plan.plan }, p.label))) : null;
-  const planCard = plan?.saas_mode ? card("Plan, usage & connected infrastructure", { icon: "org",
-    sub: `First ${plan.free_devices ?? 5} devices are free. ${plan.active_devices} active (${plan.billable_devices ?? 0} billable) · ${plan.usage?.checkins ?? 0} server check-ins in ${plan.usage?.month || "this month"}. Connect your own Obuntu Directory, AD, or servers via --with-directory and manage them from this panel.` },
-    app.can("tenant.manage") ? h("div", { class: "form-row" }, field("Subscription tier", planSel),
-      h("div", { class: "f end" }, btn(plan.stripe_enabled ? "Continue to Stripe Checkout" : "Update plan", async () => {
-        try {
-          if (plan.stripe_enabled && (planSel.value === "usage" || planSel.value === "team" || planSel.value === "enterprise")) {
-            const r = await api("POST", "/v1/billing/checkout", { plan: planSel.value });
-            if (r.url) location.href = r.url;
-            return;
-          }
-          await api("PATCH", "/v1/tenant/plan", { plan: planSel.value }); app.data.invalidate(); toast("Plan updated"); app.refresh();
-        } catch (e) { toast(e.message, true); }
-      }, { cls: "primary" }))) : null) : null;
-
-  // Platform Super-Admin card (visible only to PLATFORM_ADMIN_EMAILS)
-  const platformCard = platform ? card("Platform super-admin · All organisations", { icon: "lock", count: platform.tenants.length, flush: !!platform.tenants.length,
-    sub: `All companies on this SaaS control plane (${platform.month}). First ${platform.free_devices} devices free per company.` },
-    table([
-      { head: "Company", cell: (t) => h("span", {}, h("strong", {}, t.name), t.suspended ? " " : "", t.suspended ? pill("Suspended", "bad") : null), sort: (t) => t.name },
-      { head: "Plan", cell: (t) => pill(t.plan, t.plan === "free" ? "" : "info") },
-      { head: "Devices", num: true, cell: (t) => `${t.active_devices} (${t.billable_devices} billable)` },
-      { head: "Check-ins", num: true, cell: (t) => String(t.usage?.checkins ?? 0) },
-      { head: "Billing e-mail", cell: (t) => t.billing_email || "-" },
-      { head: "", cls: "act", cell: (t) => btn(t.suspended ? "Restore" : "Suspend", async () => {
-        try { await api("PATCH", `/v1/platform/tenants/${t.id}`, { suspended: !t.suspended }); toast(t.suspended ? "Restored" : "Suspended"); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: t.suspended ? "sm" : "danger sm" }) }],
-    platform.tenants, { label: "All organisations", empty: "No organisations yet." })) : null;
-
-  // GDPR, Post-Quantum Backups (ML-KEM-768 + ML-DSA-65), and Consent-Gated Support Access
-  const gdprCard = app.can("tenant.manage") ? card("GDPR, post-quantum backups & support privacy", { icon: "compliance",
-    sub: "ML-KEM-768 + AES-256-GCM encrypted backups signed with ML-DSA-65. Platform operators cannot view your devices or policies unless you explicitly grant time-limited support access." },
-    h("div", { class: "row" },
-      btn("Export GDPR data (JSON)", async () => {
-        try { const r = await api("GET", "/v1/tenant/gdpr/export"); download("obuntu-gdpr-export.json", "application/json", JSON.stringify(r, null, 2)); toast("GDPR export downloaded"); } catch (e) { toast(e.message, true); }
-      }, { icon: "download" }),
-      btn("Download PQ encrypted backup", async () => {
-        try { const r = await api("POST", "/v1/tenant/backup", {}); download("obuntu-pq-backup.json", "application/json", JSON.stringify(r, null, 2)); toast("ML-KEM-768 + ML-DSA-65 backup downloaded"); } catch (e) { toast(e.message, true); }
-      }, { icon: "lock" }),
-      btn("Grant 24h support access", async () => {
-        try { await api("POST", "/v1/tenant/support-grant", { hours: 24 }); toast("24h support access granted (audited)"); } catch (e) { toast(e.message, true); }
-      }, {}),
-      btn("Revoke support access", async () => {
-        try { await api("DELETE", "/v1/tenant/support-grant"); toast("Support access revoked"); } catch (e) { toast(e.message, true); }
-      }, {}),
-      btn("Erase organisation (GDPR Art. 17)", async () => {
-        if (!(await confirmTyped({ title: `Erase ${app.tenant.name}?`, word: app.tenant.name, action: "Erase all data",
-          body: h("p", {}, "Cryptographically shreds all signing keys and permanently deletes all devices, policies, archives, and audit logs.") }))) return;
-        try { await api("DELETE", "/v1/tenant/gdpr/erase", { confirm: app.tenant.name }); toast("Organisation erased"); location.hash = ""; app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "danger" }))) : null;
-
-  return h("div", { class: "stack-y" }, strip, platformCard, planCard, gdprCard, adminsCard, invitesCard, groupsCard, scimCard);
+  const manage = app.can("admins.manage"), opt = (c, f, d) => (c ? f().catch(() => d) : d), me = app.session.actor;
+  const [devs, synced, admins, tokens, invites, plan] = await Promise.all([opt(app.can("devices.read"), app.data.devices, []), opt(app.can("devices.read"), app.data.groups, []), opt(app.can("admins.read"), app.data.admins, []), opt(manage, app.data.scimTokens, []), opt(manage, app.data.invites, []), opt(app.can("tenant.read"), app.data.plan, null)]);
+  const open = invites.filter((i) => !i.accepted_at), byLink = app.session.via === "password", out = h("div", {});
+  const invite = () => {
+    const e = input({ type: "email", required: true, placeholder: "name@example.com" }), r = select({}, ROLES.map(([v, t, d]) => [v, `${t}: ${d.toLowerCase()}`]), "admin");
+    const how = byLink ? null : select({}, [["sso", "Your organisation's sign-in"], ["link", "Their own password, with a link you send"]], "sso");
+    ask({ title: "Invite someone", fields: [field("E-mail", e), field("What they may do", r), how ? field("They sign in with", how) : null], ok: "Invite", onok: async () => {
+      if (how?.value === "sso") { await api("POST", "/v1/admins", { email: e.value.trim(), role: r.value }); app.data.invalidate(); toast("They can sign in now"); app.refresh(); return; }
+      const x = await api("POST", "/v1/invites", { email: e.value.trim(), role: r.value }); app.data.invalidate();
+      clear(out, h("div", { class: "stack-y" }, h("p", {}, h("b", {}, `Send this link to ${x.email}. `), "It works once, for a week, and is only shown now."), secret(`${app.session.server.origin}/#/invite/${x.token}`)));
+    } });
+  };
+  if (manage) app.actions(act("Invite someone", invite, { cls: "primary", icon: "plus" }));
+  const people = app.can("admins.read") ? h("ul", { class: "rows" }, admins.map((a) => { const who = a.email || a.sub || a.id, [, t, d] = roleOf(a.role), sel = select({ "aria-label": `Role of ${who}` }, ROLES.map(([v, l]) => [v, l]), norm(a.role));
+    sel.addEventListener("change", async () => { try { await api("PATCH", `/v1/admins/${a.id}`, { role: sel.value }); app.data.invalidate(); toast("Changed"); app.refresh(); } catch (e) { toast(e.message, true); sel.value = norm(a.role); } });
+    return h("li", {}, h("div", { class: "rowlink still" }, glyph(String(who), "database"), h("span", { class: "row-main" }, h("b", {}, who, who === me.email ? " (you)" : ""), h("span", { class: "sub" }, a.scim_managed ? `${d}. Managed by your identity provider` : d)), manage && a.id ? sel : t,
+      manage && a.id ? act("Remove", () => ask({ title: `Remove ${who}?`, text: "They can't sign in here any more, starting now.", ok: "Remove", danger: true, onok: async () => { await api("DELETE", `/v1/admins/${a.id}`); app.data.invalidate(); app.refresh(); } }), { cls: "sm ghost" }) : null)); })) : h("p", { class: "muted" }, "Your role can't see who has access.");
+  const groups = synced.length ? synced : [...groupsOf(devs.filter((d) => d.status === "active")).entries()].map(([name, ds]) => ({ name, devices: ds.map((d) => d.hostname) }));
+  const more = (t, ...k) => h("details", { class: "more" }, h("summary", {}, t), h("div", { class: "form" }, k));
+  const scim = `${app.session.server.origin}/scim/v2`, tok = h("div", {});
+  return h("div", { class: "stack-y wide" }, out, people,
+    open.length ? h("section", {}, h("h2", { class: "sec-h" }, "Invited, not here yet"), h("ul", { class: "rows" }, open.map((i) => h("li", {}, h("div", { class: "rowlink still" }, h("span", { class: "row-main" }, h("b", {}, i.email), h("span", { class: "sub" }, `${roleOf(i.role)[1]} · ${i.expired ? "the link has expired" : "until " + new Date(i.expires_at).toLocaleDateString()}`)), act("Withdraw", async () => { await api("DELETE", `/v1/invites/${i.id}`); app.data.invalidate(); app.refresh(); }, { cls: "sm" })))))) : null,
+    groups.length ? h("section", {}, h("h2", { class: "sec-h" }, "Groups of computers"), h("ul", { class: "rows" }, groups.map((g) => h("li", {}, h("a", { class: "rowlink", href: `#/policy?group=${encodeURIComponent(g.name)}` }, h("span", { class: "row-main" }, h("b", {}, g.display_name || g.name), h("span", { class: "sub" }, g.devices.slice(0, 6).join(", ") || "No computers")), h("span", { class: "sub" }, plural(g.devices.length, "computer"))))))) : null,
+    plan?.saas_mode ? planBox(app, plan) : null,
+    manage ? more("Take people and groups from your identity provider", h("p", { class: "muted" }, "For Microsoft Entra, Okta and others that support SCIM 2.0. People who leave there lose access here at once."), field("Address", secret(scim)), tok,
+      tokens.length ? table([{ head: "Token", cell: (t) => t.label || "Without a name" }, { head: "Last used", cell: (t) => t.last_used_at ? ts(t.last_used_at) : "Never" }, { head: "Valid until", cell: (t) => new Date(t.expires_at).toLocaleDateString() + (t.expired ? " (expired)" : "") }, { head: "", cls: "act", cell: (t) => act("Revoke", async () => { await api("DELETE", `/v1/scim/tokens/${t.id}`); app.data.invalidate(); app.refresh(); }, { cls: "sm" }) }], tokens, { label: "SCIM tokens" }) : null,
+      h("div", { class: "row" }, act("Make a token", () => { const l = input({ maxlength: 80, placeholder: "Entra" }), d = input({ type: "number", min: 1, max: 730, value: "365" }); ask({ title: "New token", fields: [field("Name", l), field("Valid for this many days", d)], ok: "Make", onok: async () => { const r = await api("POST", "/v1/scim/tokens", { label: l.value.trim(), ttl_days: Number(d.value) }); app.data.invalidate(); clear(tok, field("Token, only shown now", secret(r.token))); } }); }))) : null,
+    app.can("tenant.manage") ? more("Your data", h("p", { class: "muted" }, "Everything this service holds about your organisation. The backup is encrypted with post-quantum methods (ML-KEM-768 and AES-256) and signed."),
+      h("div", { class: "row" }, act("Download everything", async () => { download("obuntu-cloud-export.json", "application/json", JSON.stringify(await api("GET", "/v1/tenant/gdpr/export"), null, 2)); }, {}), act("Download an encrypted backup", async () => { download("obuntu-cloud-backup.json", "application/json", JSON.stringify(await api("POST", "/v1/tenant/backup", {}), null, 2)); toast("Keep the recovery secret in this file somewhere safe"); }, {})),
+      app.session.server.saas_mode ? h("div", { class: "row" }, h("span", { class: "muted" }, "Support staff can't see your data unless you allow it."), act("Allow for 24 hours", async () => { await api("POST", "/v1/tenant/support-grant", { hours: 24 }); toast("Allowed for 24 hours"); }, { cls: "sm" }), act("Stop now", async () => { await api("DELETE", "/v1/tenant/support-grant"); toast("Support can no longer look"); }, { cls: "sm" })) : null,
+      h("div", { class: "row line" }, act("Delete this organisation…", () => { const n = input({ required: true }); ask({ title: `Delete ${app.tenant.name}?`, text: "All computers, rules, apps, servers, reports and logs are removed here, for good. What runs on your own servers keeps running.", fields: [field(`Type ${app.tenant.name} to confirm`, n)], ok: "Delete everything", danger: true, onok: async () => { await api("DELETE", "/v1/tenant/gdpr/erase", { confirm: n.value }); location.hash = ""; location.reload(); } }); }, { cls: "danger" }))) : null);
 }
-function roleSel(app, a) {
-  const s = h("select", { class: "sm", "aria-label": `Role of ${a.email || a.id}` }, ROLES.map(([v, t]) => h("option", { value: v, selected: v === norm(a.role) }, t)));
-  s.addEventListener("change", async () => {
-    try { await api("PATCH", `/v1/admins/${a.id}`, { role: s.value }); app.data.invalidate(); toast("Role changed"); } catch (e) { toast(e.message, true); app.refresh(); }
-  });
-  return s;
+function planBox(app, plan) {
+  const s = select({}, (plan.available_plans || []).map((p) => [p.id, p.label]), plan.plan);
+  return h("section", { class: "form" }, h("h2", { class: "sec-h" }, "Plan"), h("p", { class: "muted" }, `${plural(plan.active_devices, "computer")}; the first ${plan.free_devices ?? 5} are free.`), app.can("tenant.manage") ? h("div", { class: "row" }, s, act(plan.stripe_enabled ? "Continue to payment" : "Change plan", async () => {
+    if (plan.stripe_enabled && s.value !== "free") { const r = await api("POST", "/v1/billing/checkout", { plan: s.value }); if (r.url) location.href = r.url; return; }
+    await api("PATCH", "/v1/tenant/plan", { plan: s.value }); app.data.invalidate(); toast("Changed"); app.refresh(); }, { cls: "primary" })) : null);
 }
