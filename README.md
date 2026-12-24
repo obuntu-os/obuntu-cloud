@@ -12,10 +12,10 @@ Host it yourself (`selfhost/`, SQLite, one service) or on Cloudflare Workers + D
 - **A message** in Discord, Slack or ntfy (or a signed HTTPS message) when a deployment or backup fails.
 - **Projects with environments** such as production and staging. Apps in one environment reach each other by name; `{{database.URL}}` in a variable always holds the right address and password.
 - **A new version goes online only once it answers.** If it doesn't, the previous one stays or comes back. Any earlier version can be brought back with one click.
-- **Web addresses with HTTPS**, live logs, variables and secrets (encrypted, every look is recorded), automatic backups with restore, and deployment after every push (GitHub, GitLab, Gitea, Forgejo).
+- **Web addresses with HTTPS**, live logs, a **terminal in the browser** inside any running container, variables and secrets (encrypted, every look is recorded), automatic backups with **off-site S3-compatible copies** (Cloudflare R2, Backblaze B2, AWS S3, MinIO, Hetzner) and restore, and deployment after every push (GitHub, GitLab, Gitea, Forgejo).
 - Everything runs in rootless Podman under a separate user without sudo.
 
-Not there yet: a terminal in the browser, one app on several servers, and backups copied to another place.
+Not there yet: one app on several servers.
 
 ## Obuntu computers
 

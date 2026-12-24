@@ -44,6 +44,33 @@ const BRANCH_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,120}$/;
 const REL_RE = /^(?![-/])(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9._/ -]{1,200}$/;
 const ABS_RE = /^\/(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9._/-]{1,200}$/;
 const VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const REGION_RE = /^[a-z0-9-]{1,40}$/;
+const PREFIX_RE = /^(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9._/-]{0,120}$/;
+const CONTAINER_RE = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
+const CWD_RE = /^\/[^\u0000-\u001f]{0,400}$/;
+
+interface BackupStorageRow { tenant_id: string; endpoint: string; bucket: string; region: string; prefix: string; creds_enc: string; enabled: number; updated_at: number }
+interface BackupStorageCreds { access_key: string; secret_key: string }
+interface RemoteBackupTarget { endpoint: string; bucket: string; region: string; prefix: string; access_key: string; secret_key: string }
+
+function parseEndpoint(v: unknown): string {
+  let u: URL;
+  try { u = new URL(String(v ?? "").trim()); } catch { throw bad("Give a valid storage address, such as https://account.r2.cloudflarestorage.com"); }
+  if (u.username || u.password || u.search || u.hash) throw bad("The storage address must not include a password or query");
+  const host = u.hostname.toLowerCase();
+  if (!host || host === "169.254.169.254" || host === "metadata.google.internal" || host === "[fd00:ec2::254]") throw bad("That storage address is not allowed");
+  const lan = host === "localhost" || host === "127.0.0.1" || host === "[::1]" || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && lan)) throw bad("The storage address must use https:// (plain http:// is only allowed on a local network)");
+  return `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+}
+
+async function remoteFor(ctx: Ctx, db: D1Like, tid: string, requireEnabled: boolean): Promise<RemoteBackupTarget | null> {
+  const row = await db.prepare("SELECT * FROM deploy_backup_storage WHERE tenant_id=?").bind(tid).first<BackupStorageRow>();
+  if (!row || (requireEnabled && !row.enabled)) return null;
+  const creds = await unseal<BackupStorageCreds>(ctx, row.creds_enc, `backup-storage:${tid}`);
+  return { endpoint: row.endpoint, bucket: row.bucket, region: row.region, prefix: row.prefix, access_key: creds.access_key, secret_key: creds.secret_key };
+}
 
 export const slugify = (s: string) => {
   const x = s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 36).replace(/-+$/, "");
@@ -243,15 +270,24 @@ async function queue(ctx: Ctx, db: D1Like, r: Resource, kind: string, actor: str
   }
   const id = randomId(), pv = await unseal<Private>(ctx, r.vars_enc, r.id);      // secret values are hidden in every log line
   const mask = [...Object.values(pv.vars).filter((x) => x.secret && x.v.length >= 6).map((x) => x.v), ...(pv.git_token ? [pv.git_token] : [])];
+  const more: Record<string, unknown> = { ...extra };
+  if (kind === "backup" || (kind === "restore" && typeof more.remote_key === "string" && more.remote_key)) {
+    const remote = await remoteFor(ctx, db, r.tenant_id, kind === "backup");
+    if (remote) {
+      more.remote = remote;
+      for (const k of [remote.access_key, remote.secret_key]) if (k.length >= 6) mask.push(k);
+    }
+  }
   await db.prepare("INSERT INTO deploy_jobs (id, tenant_id, server_id, resource_id, kind, actor, cause, spec_enc, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .bind(id, r.tenant_id, r.server_id, r.id, kind, actor, cause.slice(0, 200), await seal(ctx, { spec: spec ?? (await specOf(ctx, db, r)), mask, ...extra }, id), ctx.now).run();
-  const drop = kind === "logs" ? 1 : KEEP_JOBS;                                // keep history short
-  const { results: old } = await db.prepare(`SELECT id FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind${kind === "logs" ? "=" : "<>"}'logs' AND state NOT IN ('queued','running') ORDER BY created_at DESC LIMIT 200 OFFSET ?`).bind(r.id, r.tenant_id, drop).all<{ id: string }>();
+    .bind(id, r.tenant_id, r.server_id, r.id, kind, actor, cause.slice(0, 200), await seal(ctx, { spec: spec ?? (await specOf(ctx, db, r)), mask, ...more }, id), ctx.now).run();
+  const drop = kind === "logs" ? 1 : kind === "exec" ? 20 : KEEP_JOBS;         // keep history short
+  const where = kind === "logs" ? "kind='logs'" : kind === "exec" ? "kind='exec'" : "kind NOT IN ('logs','exec')";
+  const { results: old } = await db.prepare(`SELECT id FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND ${where} AND state NOT IN ('queued','running') ORDER BY created_at DESC LIMIT 200 OFFSET ?`).bind(r.id, r.tenant_id, drop).all<{ id: string }>();
   for (const o of old) {
     await db.prepare("DELETE FROM deploy_logs WHERE job_id=?").bind(o.id).run();
     await db.prepare("DELETE FROM deploy_jobs WHERE id=?").bind(o.id).run();
   }
-  if (kind !== "logs" && kind !== "backup") await db.prepare("UPDATE deploy_resources SET updated_at=? WHERE id=?").bind(ctx.now, r.id).run();
+  if (!["logs", "backup", "exec"].includes(kind)) await db.prepare("UPDATE deploy_resources SET updated_at=? WHERE id=?").bind(ctx.now, r.id).run();
   return id;
 }
 const jobOut = (j: Job) => ({ id: j.id, resource_id: j.resource_id, kind: j.kind, state: j.state, actor: j.actor, cause: j.cause, error: j.error, result: parseJsonCol(j.result, {}),
@@ -269,12 +305,49 @@ export async function overview(ctx: Ctx, req: Request): Promise<Response> {
   const a = await admin(ctx, req, "deploy.read");
   await heat(a, ctx);
   const all = async <T>(q: string) => (await a.db.prepare(q).bind(a.tid).all<T>()).results;
-  const [servers, projects, envs, resources, jobs] = await Promise.all([
+  const [servers, projects, envs, resources, jobs, storage] = await Promise.all([
     all<Server>("SELECT * FROM deploy_servers WHERE tenant_id=? ORDER BY created_at"), all<any>("SELECT * FROM deploy_projects WHERE tenant_id=? ORDER BY name"),
     all<any>("SELECT * FROM deploy_envs WHERE tenant_id=? ORDER BY created_at"), all<Resource>("SELECT * FROM deploy_resources WHERE tenant_id=? ORDER BY created_at"),
-    all<Job>("SELECT * FROM deploy_jobs WHERE tenant_id=? AND kind<>'logs' ORDER BY created_at DESC LIMIT 60")]);
+    all<Job>("SELECT * FROM deploy_jobs WHERE tenant_id=? AND kind NOT IN ('logs','exec') ORDER BY created_at DESC LIMIT 60"),
+    a.db.prepare("SELECT endpoint, bucket, region, prefix, enabled, updated_at FROM deploy_backup_storage WHERE tenant_id=?").bind(a.tid).first<Omit<BackupStorageRow, "tenant_id" | "creds_enc">>()]);
   return json({ servers: servers.map((s) => serverOut(s, ctx.now)), projects: projects.map((p) => ({ id: p.id, name: p.name, description: p.description })), envs: envs.map((e) => ({ id: e.id, project_id: e.project_id, name: e.name })),
-    resources: resources.map((r) => resourceOut(r, servers.find((s) => s.id === r.server_id))), jobs: jobs.map(jobOut) });
+    resources: resources.map((r) => resourceOut(r, servers.find((s) => s.id === r.server_id))), jobs: jobs.map(jobOut),
+    backup_storage: storage ? { configured: true, enabled: !!storage.enabled, endpoint: storage.endpoint, bucket: storage.bucket, region: storage.region, prefix: storage.prefix, updated_at: iso(storage.updated_at) } : { configured: false, enabled: false } });
+}
+export async function getBackupStorage(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await admin(ctx, req, "deploy.read");
+  const row = await a.db.prepare("SELECT * FROM deploy_backup_storage WHERE tenant_id=?").bind(a.tid).first<BackupStorageRow>();
+  if (!row) return json({ configured: false, enabled: false });
+  const creds = a.manage ? await unseal<BackupStorageCreds>(ctx, row.creds_enc, `backup-storage:${a.tid}`) : null;
+  return json({ configured: true, enabled: !!row.enabled, endpoint: row.endpoint, bucket: row.bucket, region: row.region, prefix: row.prefix, ...(creds ? { access_key: creds.access_key } : {}), has_secret: true, updated_at: iso(row.updated_at) });
+}
+export async function putBackupStorage(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await admin(ctx, req, "deploy.manage"), b = (await readJson(req, 8192)) as Record<string, any>;
+  const existing = await a.db.prepare("SELECT * FROM deploy_backup_storage WHERE tenant_id=?").bind(a.tid).first<BackupStorageRow>();
+  const oldCreds = existing ? await unseal<BackupStorageCreds>(ctx, existing.creds_enc, `backup-storage:${a.tid}`) : null;
+  const endpoint = parseEndpoint(b.endpoint);
+  const bucket = String(b.bucket ?? "").trim().toLowerCase();
+  if (!BUCKET_RE.test(bucket)) throw bad("Give a valid bucket name (small letters, digits, dots and dashes)");
+  const region = String(b.region || "auto").trim().toLowerCase();
+  if (!REGION_RE.test(region)) throw bad("That region name is not valid");
+  const prefix = String(b.prefix ?? "").trim().replace(/^\/+|\/+$/g, "");
+  if (!PREFIX_RE.test(prefix)) throw bad("The folder prefix must only contain letters, digits, /, -, _ and .");
+  const access_key = String(b.access_key ?? oldCreds?.access_key ?? "").trim();
+  if (!/^[\x21-\x7e]{4,128}$/.test(access_key)) throw bad("Give a valid access key");
+  const rawSecret = b.secret_key === undefined || b.secret_key === null || b.secret_key === "" ? oldCreds?.secret_key ?? "" : String(b.secret_key).trim();
+  if (!/^[\x21-\x7e]{8,256}$/.test(rawSecret)) throw bad("Give a valid secret key");
+  const enabled = b.enabled === undefined ? 1 : b.enabled ? 1 : 0;
+  const creds_enc = await seal(ctx, { access_key, secret_key: rawSecret }, `backup-storage:${a.tid}`);
+  await a.db.prepare("INSERT INTO deploy_backup_storage (tenant_id, endpoint, bucket, region, prefix, creds_enc, enabled, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id) DO UPDATE SET endpoint=excluded.endpoint, bucket=excluded.bucket, region=excluded.region, prefix=excluded.prefix, creds_enc=excluded.creds_enc, enabled=excluded.enabled, updated_at=excluded.updated_at")
+    .bind(a.tid, endpoint, bucket, region, prefix, creds_enc, enabled, ctx.now).run();
+  await audit(ctx, a.tid, a.who, "deploy.backup_storage.update", `${bucket} (${enabled ? "on" : "off"})`, a.db);
+  return json({ ok: true, configured: true, enabled: !!enabled, endpoint, bucket, region, prefix, access_key, has_secret: true });
+}
+export async function deleteBackupStorage(ctx: Ctx, req: Request): Promise<Response> {
+  const a = await admin(ctx, req, "deploy.manage");
+  await a.db.prepare("DELETE FROM deploy_backup_storage WHERE tenant_id=?").bind(a.tid).run();
+  await audit(ctx, a.tid, a.who, "deploy.backup_storage.remove", "off-site storage", a.db);
+  return json({ ok: true });
 }
 export async function catalog(ctx: Ctx, req: Request): Promise<Response> {
   await admin(ctx, req, "deploy.read");
@@ -411,7 +484,7 @@ export async function getResource(ctx: Ctx, req: Request, id: string): Promise<R
   const a = await admin(ctx, req, "deploy.read"), r = await one<Resource>(a, "deploy_resources", id, "app");
   await heat(a, ctx);
   const s = await one<Server>(a, "deploy_servers", r.server_id, "server"), p = await unseal<Private>(ctx, r.vars_enc, r.id);
-  const { results: jobs } = await a.db.prepare("SELECT * FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind<>'logs' ORDER BY created_at DESC LIMIT 40").bind(id, a.tid).all<Job>();
+  const { results: jobs } = await a.db.prepare("SELECT * FROM deploy_jobs WHERE resource_id=? AND tenant_id=? AND kind NOT IN ('logs','exec') ORDER BY created_at DESC LIMIT 40").bind(id, a.tid).all<Job>();
   return json({ ...resourceOut(r, s), server: serverOut(s, ctx.now), vars: Object.entries(p.vars).map(([name, x]) => ({ name, value: x.secret ? null : x.v, secret: !!x.secret, build: !!x.build })),
     has_git_token: !!p.git_token, compose: a.manage ? parseJsonCol<Config>(r.config, { domains: [] }).compose ?? null : null, hook_path: `/v1/hooks/${a.tid}/${r.id}`, jobs: jobs.map(jobOut) });
 }
@@ -456,14 +529,13 @@ async function forget(db: D1Like, id: string) {
   for (const t of ["deploy_jobs", "deploy_domains"]) await db.prepare(`DELETE FROM ${t} WHERE resource_id=?`).bind(id).run();
   await db.prepare("DELETE FROM deploy_resources WHERE id=?").bind(id).run();
 }
-const ACTIONS: Record<string, Cap> = { deploy: "deploy.operate", restart: "deploy.operate", start: "deploy.operate", stop: "deploy.operate", logs: "deploy.operate", backup: "deploy.operate", rollback: "deploy.manage", restore: "deploy.manage" };
+const ACTIONS: Record<string, Cap> = { deploy: "deploy.operate", restart: "deploy.operate", start: "deploy.operate", stop: "deploy.operate", logs: "deploy.operate", backup: "deploy.operate", rollback: "deploy.manage", restore: "deploy.manage", exec: "deploy.manage" };
 export async function action(ctx: Ctx, req: Request, id: string): Promise<Response> {
-  const b = await readJson(req, 4096), act = String(b.action), cap = Object.hasOwn(ACTIONS, act) ? ACTIONS[act] : null;
+  const b = (await readJson(req, 8192)) as Record<string, any>, act = String(b.action), cap = Object.hasOwn(ACTIONS, act) ? ACTIONS[act] : null;
   if (!cap) throw bad("Unknown action");
   const a = await admin(ctx, req, cap), r = await one<Resource>(a, "deploy_resources", id, "app");
   await heat(a, ctx);
   if (r.state === "removing") throw new HttpError(409, "removing", "This is being removed.");
-  if (act !== "logs") await audit(ctx, a.tid, a.who, `deploy.${act}`, r.name, a.db);
   let kind = act, cause = "", extra: Record<string, unknown> = {}, spec: Spec | undefined;
   if (act === "rollback") {
     const j = await one<Job>(a, "deploy_jobs", b.job, "deployment"), res = parseJsonCol<{ image?: string; commit?: string }>(j.result, {});
@@ -475,11 +547,21 @@ export async function action(ctx: Ctx, req: Request, id: string): Promise<Respon
     spec.routes = (await specOf(ctx, a.db, r)).routes;                           // the old version, at today's web addresses
     kind = "deploy"; cause = `Back to the version of ${iso(j.created_at).slice(0, 16).replace("T", " ")}`; extra = { commit: res.commit };
   } else if (act === "restore") {
-    const j = await one<Job>(a, "deploy_jobs", b.job, "backup"), res = parseJsonCol<{ file?: string }>(j.result, {});
+    const j = await one<Job>(a, "deploy_jobs", b.job, "backup"), res = parseJsonCol<{ file?: string; remote_key?: string }>(j.result, {});
     if (j.resource_id !== id || j.kind !== "backup" || j.state !== "done" || !res.file) throw bad("That backup can't be restored");
     if (b.confirm !== r.name) throw new HttpError(400, "confirmation_required", "Type the name to confirm.");
-    extra = { file: res.file };
+    extra = { file: res.file, ...(res.remote_key ? { remote_key: res.remote_key } : {}) };
   } else if (act === "logs") extra = { lines: 400 };
+  else if (act === "exec") {
+    const command = typeof b.command === "string" ? b.command.trim() : "";
+    if (!command || command.length > 2000 || command.includes("\u0000")) throw bad("Type a command to run inside the container");
+    const container = b.container ? String(b.container).trim() : "";
+    if (container && !CONTAINER_RE.test(container)) throw bad("That container name is not valid");
+    const cwd = b.cwd ? String(b.cwd).trim() : "/";
+    if (!CWD_RE.test(cwd)) throw bad("The folder path must start with /");
+    extra = { command, cwd, ...(container ? { container } : {}) };
+  }
+  if (act !== "logs") await audit(ctx, a.tid, a.who, `deploy.${act}`, act === "exec" && extra.container ? `${r.name}/${extra.container}` : r.name, a.db);
   const job = await queue(ctx, a.db, r, kind, a.who, cause, extra, spec);
   if (kind === "deploy") await a.db.prepare("UPDATE deploy_resources SET state='starting' WHERE id=?").bind(id).run();
   return json({ job_id: job }, 202);
@@ -562,15 +644,16 @@ async function agent(ctx: Ctx, req: Request): Promise<{ db: D1Like; s: Server }>
   if (!s) throw no;
   return { db, s };
 }
-const LANES: Record<string, string> = { build: "'deploy'", data: "'backup','restore'", quick: "'start','stop','restart','remove','logs'" };
+const LANES: Record<string, string> = { build: "'deploy'", data: "'backup','restore'", quick: "'start','stop','restart','remove','logs','exec'" };
 export async function agentPoll(ctx: Ctx, req: Request): Promise<Response> {
   const { db, s } = await agent(ctx, req), b = (await readJson(req, 512 * 1024)) as Record<string, any>;
   await db.prepare("UPDATE deploy_servers SET last_seen=?, facts=? WHERE id=?").bind(ctx.now, JSON.stringify(cleanFacts(b.facts)), s.id).run();
   if (b.fresh) await db.prepare("UPDATE deploy_jobs SET state='failed', error='The server restarted while this was running', finished_at=? WHERE server_id=? AND state='running'").bind(ctx.now, s.id).run();
   if (Array.isArray(b.resources)) for (const x of b.resources.slice(0, 500)) {
     if (!HEXID.test(String(x?.id)) || !["running", "starting", "stopped", "failed"].includes(x.state)) continue;
+    const containers = Array.isArray(x.containers) ? x.containers.map(String).filter((c: string) => CONTAINER_RE.test(c)).slice(0, 20) : undefined;
     await db.prepare("UPDATE deploy_resources SET state=?, state_note=?, stats=? WHERE id=? AND server_id=? AND state<>'removing' AND NOT EXISTS (SELECT 1 FROM deploy_jobs j WHERE j.resource_id=deploy_resources.id AND j.kind IN ('deploy','start','stop','restart','restore') AND j.state IN ('queued','running'))")
-      .bind(x.state, String(x.note ?? "").slice(0, 200), JSON.stringify({ cpu_pct: Number(x.cpu_pct) || 0, mem: Number(x.mem) || 0 }), x.id, s.id).run();
+      .bind(x.state, String(x.note ?? "").slice(0, 200), JSON.stringify({ cpu_pct: Number(x.cpu_pct) || 0, mem: Number(x.mem) || 0, ...(containers?.length ? { containers } : {}) }), x.id, s.id).run();
   }
   if (Math.floor((s.last_seen ?? 0) / MIN) !== Math.floor(ctx.now / MIN)) await everyMinute(ctx, db, s);
   const jobs: unknown[] = [];
@@ -582,7 +665,7 @@ export async function agentPoll(ctx: Ctx, req: Request): Promise<Response> {
     const got = await db.prepare("UPDATE deploy_jobs SET state='running', started_at=?, touched_at=? WHERE id=? AND state='queued'").bind(ctx.now, ctx.now, j.id).run();
     if (got.meta.changes) jobs.push({ id: j.id, kind: j.kind, lane, ...(await unseal<object>(ctx, j.spec_enc, j.id)) });
   }
-  return json({ jobs, wait: jobs.length || s.hot_until > ctx.now ? 1.5 : 6 });
+  return json({ jobs, wait: jobs.length ? 0.5 : s.hot_until > ctx.now ? 1.2 : 6 });
 }
 async function everyMinute(ctx: Ctx, db: D1Like, s: Server) {
   await db.prepare("UPDATE deploy_jobs SET state='failed', error='The server stopped reporting', finished_at=? WHERE server_id=? AND state='running' AND touched_at<?").bind(ctx.now, s.id, ctx.now - STUCK_MS).run();
@@ -608,8 +691,9 @@ export async function agentDone(ctx: Ctx, req: Request, id: string): Promise<Res
   const j = await db.prepare("SELECT * FROM deploy_jobs WHERE id=? AND server_id=?").bind(id, s.id).first<Job>();
   if (!j) throw new HttpError(404, "not_found");
   const ok = b.ok === true, res: Record<string, unknown> = {};
-  for (const k of ["image", "commit", "commit_message", "file"]) if (typeof b.result?.[k] === "string") res[k] = b.result[k].slice(0, 300);
+  for (const k of ["image", "commit", "commit_message", "file", "remote_key", "remote_bucket", "cwd"]) if (typeof b.result?.[k] === "string") res[k] = b.result[k].slice(0, 300);
   if (Number.isFinite(b.result?.size)) res.size = b.result.size;
+  if (Number.isInteger(b.result?.exit_code)) res.exit_code = b.result.exit_code;
   if (j.state === "running") await db.prepare("UPDATE deploy_jobs SET state=?, error=?, result=?, finished_at=? WHERE id=?").bind(ok ? "done" : "failed", String(b.error ?? "").slice(0, 500), JSON.stringify(res), ctx.now, id).run();
   const r = await db.prepare("SELECT * FROM deploy_resources WHERE id=?").bind(j.resource_id).first<Resource>();
   if (!r) return json({ ok: true });
@@ -627,4 +711,4 @@ export async function agentDone(ctx: Ctx, req: Request, id: string): Promise<Res
   return json({ ok: true });
 }
 
-export const DEPLOY_TABLES = ["deploy_logs", "deploy_jobs", "deploy_domains", "deploy_resources", "deploy_envs", "deploy_projects", "deploy_servers"];
+export const DEPLOY_TABLES = ["deploy_logs", "deploy_jobs", "deploy_domains", "deploy_resources", "deploy_envs", "deploy_projects", "deploy_servers", "deploy_backup_storage"];

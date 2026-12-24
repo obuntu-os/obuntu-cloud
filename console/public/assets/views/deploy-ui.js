@@ -9,7 +9,7 @@ export const STATE = {
 };
 export const state = (s) => { const [k, t] = STATE[s] || ["", s]; return h("span", { class: "state " + k }, t); };
 export const KIND = { app: "App", database: "Database", service: "Ready-made app" };
-export const JOB = { deploy: "Deployment", restart: "Restart", start: "Start", stop: "Stop", backup: "Backup", restore: "Restore", remove: "Removal" };
+export const JOB = { deploy: "Deployment", restart: "Restart", start: "Start", stop: "Stop", backup: "Backup", restore: "Restore", remove: "Removal", exec: "Terminal" };
 const JOBSTATE = { queued: ["busy", "Waiting"], running: ["busy", "Busy"], done: ["ok", "Done"], failed: ["bad", "Failed"], cancelled: ["", "Stopped"] };
 export const jobState = (s) => { const [k, t] = JOBSTATE[s] || ["", s]; return h("span", { class: "state " + k }, t); };
 export const active = (j) => j && (j.state === "queued" || j.state === "running");

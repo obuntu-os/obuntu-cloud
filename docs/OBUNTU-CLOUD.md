@@ -43,8 +43,10 @@ compliance evidence, and remote support).
 4. **Networks:** each environment has its own Podman network. Only the web proxy is reachable from outside. Databases are never published.
 5. **Secrets:** variables, access tokens and job descriptions are encrypted with `MASTER_KEY`. Values marked secret are not sent to the browser
    unless an owner or administrator asks to see them, which is recorded, and they are blanked out in logs.
-6. **Backups** stay on the server (`/var/lib/obuntu-deployd/backups`). PostgreSQL, MariaDB and MongoDB are backed up while running; storage folders and Valkey
-   pause for a moment. Before a restore, a copy of the current data is made. Copy backups to another place yourself.
+6. **Backups** stay on the server (`/var/lib/obuntu-deployd/backups`), and can also be copied automatically to S3-compatible off-site storage
+   (Cloudflare R2, Backblaze B2, AWS S3, MinIO or Hetzner) signed with AWS Signature Version 4. PostgreSQL, MariaDB and MongoDB are backed up while
+   running; storage folders and Valkey pause for a moment. Before a restore, a copy of the current data is made; if a backup is no longer on the
+   server, restore downloads it from off-site storage.
 7. **Web addresses:** a new server gets `NAME.<its-ip>.sslip.io` over plain HTTP, so an app works at once. Set your own domain on the server page
    for HTTPS (Let's Encrypt through Caddy).
 
@@ -53,6 +55,8 @@ compliance evidence, and remote support).
    file. Refused: `build`, `privileged`, `network_mode`, `cap_add`, `devices`, folders of the server itself and everything else that reaches outside.
    Not used, without a refusal: `healthcheck`, `restart` (always on), `deploy`, `networks`, `env_file` (put those values under Variables).
 9. **Messages** (Activity › Messages): paste a webhook address of Discord, Slack or ntfy. That address is a secret, so it is not shown again.
+10. **Terminal in the browser** (App › Terminal): owners and administrators can run commands inside any running container (`podman exec`, never on
+    the host) with working directory tracking, container selection for Compose apps, secret masking, a 60-second limit and full audit logging.
 
 Who can do what: everyone sees apps and servers; help desk deploys, restarts and reads logs; owners and administrators do the rest.
 Whoever can deploy an app can run any program on that server as the user `obuntu-deploy`, so give that role with care and don't put
