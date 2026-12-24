@@ -82,6 +82,12 @@ function publicBase(ctx: WebCtx, req: Request): URL {
   try { if (ctx.env.PUBLIC_URL) return new URL(ctx.env.PUBLIC_URL); } catch { /* fall back */ }
   return new URL(req.url);
 }
+/** The origins this console answers to. On one computer, localhost and 127.0.0.1 are the same place. */
+function ownOrigins(ctx: WebCtx, req: Request): Set<string> {
+  const base = publicBase(ctx, req), out = new Set([new URL(req.url).origin, base.origin]);
+  if (base.hostname === "127.0.0.1" || base.hostname === "localhost") for (const n of ["127.0.0.1", "localhost"]) out.add(`${base.protocol}//${n}${base.port ? `:${base.port}` : ""}`);
+  return out;
+}
 const isHttps = (ctx: WebCtx, req: Request) => publicBase(ctx, req).protocol === "https:";
 const cookieName = (https: boolean, n: string) => (https ? "__Host-" : "") + n;
 function setCookie(name: string, value: string, https: boolean, maxAge: number, sameSite: "Strict" | "Lax"): string {
@@ -145,14 +151,14 @@ function csrfOk(ctx: WebCtx, req: Request, sess: Session): void {
   if (site && site !== "same-origin" && site !== "none") throw new HttpError(403, "csrf", "cross-site request refused");
   const origin = req.headers.get("origin");
   if (origin) {
-    const ok = new Set([new URL(req.url).origin, publicBase(ctx, req).origin]);
+    const ok = ownOrigins(ctx, req);
     if (!ok.has(origin)) throw new HttpError(403, "csrf", "cross-origin request refused");
   }
   if (!eq(req.headers.get("x-csrf-token") ?? "", sess.csrf)) throw new HttpError(403, "csrf", "missing or wrong CSRF token: reload the page");
 }
 function sameOriginOnly(ctx: WebCtx, req: Request) {            // sign-in forms have no session yet
   const site = req.headers.get("sec-fetch-site"), origin = req.headers.get("origin");
-  const ok = new Set([new URL(req.url).origin, publicBase(ctx, req).origin]);
+  const ok = ownOrigins(ctx, req);
   if ((site && site !== "same-origin") || !origin || !ok.has(origin)) throw new HttpError(403, "csrf", "cross-origin request refused");
 }
 
@@ -396,21 +402,21 @@ export async function handleWeb(req: Request, env: WebEnv, over: Partial<WebCtx>
       if (p === "/console/auth/callback" && req.method === "GET") { await rateLimit(ctx, `login:${peer || "-"}`, 30, 600); return secure(await oidcCallback(ctx, req), https); }
       if (p === "/console/auth/directory" && req.method === "POST") return secure(await directorySignin(ctx, req, peer || "-"), https);
       if (p === "/console/auth/signup" && req.method === "POST") {
-        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        if (!ownOrigins(ctx, req).has(req.headers.get("origin") ?? "")) throw new HttpError(403, "csrf", "cross-site request refused");
         await rateLimit(ctx, `signup:${peer || "-"}`, 10, 900);
         const r = await signupCompany(ctx, await readJson(req, 4 * 1024));
         const s = await createSession(ctx, req, r.actor, "password");
         return secure(json({ ok: true, csrf: s.csrf, tenant_id: r.tenant_id, name: r.name, fingerprint: r.fingerprint }, 201, { "set-cookie": s.cookie }), https);
       }
       if (p === "/console/auth/password" && req.method === "POST") {
-        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        if (!ownOrigins(ctx, req).has(req.headers.get("origin") ?? "")) throw new HttpError(403, "csrf", "cross-site request refused");
         await rateLimit(ctx, `pw:${peer || "-"}`, 15, 900);
         const actor = await loginPassword(ctx, await readJson(req, 4 * 1024));
         const s = await createSession(ctx, req, actor, "password");
         return secure(json({ ok: true, csrf: s.csrf }, 200, { "set-cookie": s.cookie }), https);
       }
       if (p === "/console/auth/accept-invite" && req.method === "POST") {
-        if (req.headers.get("origin") !== publicBase(ctx, req).origin) throw new HttpError(403, "csrf", "cross-site request refused");
+        if (!ownOrigins(ctx, req).has(req.headers.get("origin") ?? "")) throw new HttpError(403, "csrf", "cross-site request refused");
         await rateLimit(ctx, `inv:${peer || "-"}`, 15, 900);
         const r = await acceptInvite(ctx, await readJson(req, 4 * 1024));
         const s = await createSession(ctx, req, r.actor, "password");

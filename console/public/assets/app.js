@@ -70,9 +70,9 @@ function signin(login, note) {
   const pwForm = h("form", { onsubmit: async (e) => {
     e.preventDefault(); clear(err); pwBtn.disabled = true;
     try { await passwordLogin(em.value.trim(), pw.value); pw.value = ""; start(); }
-    catch (x) { pw.value = ""; clear(err, banner(x.status === 429 ? x.message : "That e-mail or password was not accepted.", "bad")); }
+    catch (x) { pw.value = ""; clear(err, banner(x.status === 401 ? "That e-mail or password is not right." : x.status ? x.message : "Obuntu Cloud can't be reached. Is it still running?", "bad")); }
     finally { pwBtn.disabled = false; }
-  } }, field("Work e-mail", em), field("Password", pw), pwBtn);
+  } }, field("Work e-mail", em), field("Password", pw), h("label", { class: "show-pw" }, h("input", { type: "checkbox", onchange: (e) => { pw.type = e.target.checked ? "text" : "password"; } }), "Show password"), pwBtn);
 
   const co = h("input", { type: "text", required: true, maxlength: 80, placeholder: "Acme Ltd", "aria-label": "Company name" });
   const sem = h("input", { type: "email", autocomplete: "email", required: true, placeholder: "owner@company.com", "aria-label": "Owner e-mail" });
