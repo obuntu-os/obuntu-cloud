@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Set up the self-hosted Obuntu Enterprise Center on this computer.
+# Set up the self-hosted Obuntu Cloud on this computer.
 #   sudo ./selfhost/obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
 #        (--owner-email you@example.com | --directory-realm CORP.EXAMPLE | --oidc-issuer URL --oidc-client-id ID --owner-email you@example.com)
 # With only --owner-email you get a link to choose a password: no other sign-in system is needed.
@@ -59,7 +59,7 @@ env_file="$etc/console.env"
 if [ ! -e "$env_file" ]; then
   old_umask="$(umask)"; umask 0137
   {
-    echo "# Obuntu Enterprise Center (self-hosted). Written by obuntu-console-setup; safe to edit."
+    echo "# Obuntu Cloud (self-hosted). Written by obuntu-console-setup; safe to edit."
     echo "OBUNTU_CONSOLE_DB=/var/lib/obuntu-console/console.db"
     echo "OBUNTU_CONSOLE_MASTER_KEY_FILE=/var/lib/obuntu-console/master.key"
     echo "PUBLIC_URL=${url%/}"
@@ -89,7 +89,7 @@ if [ "$real" = 1 ]; then
   install -m 0644 "$src/selfhost/obuntu-console.service" /etc/systemd/system/obuntu-console.service
   systemctl daemon-reload
   systemctl enable --now obuntu-console.service
-  echo "Obuntu Enterprise Center is running on ${listen}:${port}. Put HTTPS in front of it, then open ${url%/}"
+  echo "Obuntu Cloud is running on ${listen}:${port}. Put HTTPS in front of it, then open ${url%/}"
   [ -z "$invite" ] || echo "Choose your password here (works once, for a day): ${url%/}/#/invite/$invite"
 else
   mkdir -p "$prefix/etc/systemd/system"

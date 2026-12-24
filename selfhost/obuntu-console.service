@@ -1,5 +1,5 @@
 [Unit]
-Description=Obuntu Enterprise Center (self-hosted web console)
+Description=Obuntu Cloud (self-hosted web console)
 Documentation=https://github.com/obuntu-os/obuntu-cloud/blob/master/docs/OBUNTU-CLOUD.md
 After=network-online.target
 Wants=network-online.target

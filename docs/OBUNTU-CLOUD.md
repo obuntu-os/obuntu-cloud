@@ -25,6 +25,35 @@ A computer can join a self-hosted Obuntu Directory, Obuntu Cloud, or **both toge
 `directory_realm`, where the directory handles user Kerberos/LDAP sign-ins while Cloud provides off-network inventory,
 compliance evidence, and remote support).
 
+## Apps on your own servers (Deploy)
+
+```
+ browser ──HTTPS──▶ Obuntu Cloud ◀──HTTPS, outwards only── obuntu-deployd on your server ──▶ rootless Podman
+ GitHub push ─────▶ (signed)                                                      └─▶ Caddy: ports 80 and 443
+```
+
+1. **Servers › Connect a server** gives one command. It installs Podman, git and `aardvark-dns` from Ubuntu, makes the user `obuntu-deploy`
+   (no password, no sudo), lets it use ports 80 and up (`net.ipv4.ip_unprivileged_port_start`), and starts `obuntu-deployd.service`.
+   The code in the command works once, for an hour, and is swapped for the server's own token. Cloud stores only hashes of both.
+2. The server asks for work every 6 seconds, or every 1.5 seconds while somebody is looking. A job is a structured description, never a
+   shell command. The only commands that come from you (build and start) run inside the app's own container.
+3. **A deployment** gets the code or image, builds, starts the new version next to the old one, waits until it answers on its port (or on the
+   health check page), moves the web address over, and then removes the old version. An app with its own storage, a database, or a
+   service of several parts is stopped first, because two copies must not write to the same files; if the new one fails, the old one is started again.
+4. **Networks:** each environment has its own Podman network. Only the web proxy is reachable from outside. Databases are never published.
+5. **Secrets:** variables, access tokens and job descriptions are encrypted with `MASTER_KEY`. Values marked secret are not sent to the browser
+   unless an owner or administrator asks to see them, which is recorded, and they are blanked out in logs.
+6. **Backups** stay on the server (`/var/lib/obuntu-deployd/backups`). PostgreSQL, MariaDB and MongoDB are backed up while running; storage folders and Valkey
+   pause for a moment. Before a restore, a copy of the current data is made. Copy backups to another place yourself.
+7. **Web addresses:** a new server gets `NAME.<its-ip>.sslip.io` over plain HTTP, so an app works at once. Set your own domain on the server page
+   for HTTPS (Let's Encrypt through Caddy).
+
+Who can do what: everyone sees apps and servers; help desk deploys, restarts and reads logs; owners and administrators do the rest.
+Whoever can deploy an app can run any program on that server as the user `obuntu-deploy`, so give that role with care and don't put
+two organisations that don't trust each other on one server.
+
+Remove it from a server: `sudo sh /usr/local/lib/obuntu-deployd/install.sh --remove` (add `--delete-data` to delete the apps' data too).
+
 ## What cannot run on Cloudflare
 
 A Samba AD domain controller (LDAP, Kerberos, SMB, DNS, replication) needs long-lived TCP/UDP servers and a
@@ -228,7 +257,7 @@ Local testing needs no account: `npm test` (Node 22+), or `npm run dev` after `n
 
 ## Web console
 
-The **Enterprise Center** is also a web page, so an administrator can manage the fleet from any browser. It has the same
+The console is a web page, so an administrator can manage the fleet from any browser. It has the same
 eleven sections as the desktop app (Overview, Devices & inventory, Users & groups, Join / Leave, Policy & permissions,
 Network & access, Apps, Updates, Diagnostics, Compliance, Remote support), in Obuntu's look, light or dark, and works on a
 phone. It is plain HTML, CSS and JavaScript served by the service itself: no framework, and no request to any other site

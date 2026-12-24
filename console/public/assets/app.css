@@ -622,3 +622,5 @@ a.rowlink:hover,button.rowlink:hover{background:var(--surface-2)}
 .rowlink.still{cursor:default}.rows.tight .rowlink{min-height:54px;padding-block:8px}.grow{flex:1;min-width:200px}.grow input,.wide>input[type=search]{width:100%}.rowlink select{height:34px;border-radius:17px;font-size:14px}
 .rowlink>.state:empty{min-width:0}.tw table{font-size:15px}.tw th,.tw th button{font-size:14px;color:var(--ink-3);background:none}.tw{border:0}.tw td,.tw th{padding:12px 14px}
 .code-big{font-size:26px;font-weight:600;background:none;padding:0;color:var(--ink)}.ts{font-family:var(--sans)}
+.tabs2{scrollbar-width:none}
+@media (max-width:900px){.shell{grid-template-columns:minmax(0,1fr)}.rowlink{gap:12px;padding-inline:6px}.jump span{display:inline}}
