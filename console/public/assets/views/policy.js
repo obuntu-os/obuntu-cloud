@@ -2,12 +2,12 @@ import { h, field, table, pill, stat, ts, toast, confirmTyped, banner, plural, e
 import { api } from "../api.js";
 import { buildEditor } from "../policy-editor.js";
 import { settingsOf } from "../data.js";
-export const title = "Policy & permissions";
-export const subtitle = "Author, plan and publish signed policy. Computers apply the newest policy that targets them.";
+export const title = "Rules";
+export const subtitle = "Settings that every computer, or a group of them, must follow.";
 
 export async function view(app, arg) {
   const tab = arg === "groups" || arg === "history" ? arg : "edit";
-  const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Policy views" }, [["edit", "Policy studio", "policy"], ["groups", "Permissions per group", "users"], ["history", "Published policies", "archive"]]
+  const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Policy views" }, [["edit", "Edit", "policy"], ["groups", "Per group", "users"], ["history", "History", "archive"]]
     .map(([id, t, ic]) => h("button", { type: "button", role: "tab", "aria-selected": String(id === tab), onclick: () => app.go("policy" + (id === "edit" ? "" : "/" + id)) }, icon(ic), t)));
   const body = tab === "groups" ? await groupsTab(app) : tab === "history" ? await historyTab(app) : await editTab(app);
   return h("div", { class: "stack-y" }, tabs, body);
@@ -50,40 +50,40 @@ async function editTab(app, preset = {}) {
     let p, r;
     try { p = payload(); r = await api("POST", "/console/api/policy/plan", p); } catch (e) { return toast(e.message, true); }
     const byo = r.signing_mode === "byo";
-    const pub = btn("Publish signed policy", async () => {
+    const pub = btn("Publish", async () => {
       if (byo && !sig.value.trim()) return toast("Paste the signature first", true);
-      if (!(await confirmTyped({ title: "Publish this policy?", danger: false, action: "Publish", word: "",
-        body: h("div", {}, h("p", {}, `${plural(r.matched_devices, "computer")} will receive serial ${r.next_serial}, ${byo ? "signed by your key" : "signed by this service"}.`),
-          h("p", { class: "hint" }, `Valid until ${new Date(r.expires).toLocaleDateString()}. Each ring gets it after its delay.`)) }))) return;
+      if (!(await confirmTyped({ title: "Publish these rules?", danger: false, action: "Publish", word: "",
+        body: h("div", {}, h("p", {}, `${plural(r.matched_devices, "computer")} will get version ${r.next_serial}, ${byo ? "signed by your key" : "signed by this service"}.`),
+          h("p", { class: "hint" }, `Valid until ${new Date(r.expires).toLocaleDateString()}. Each wave gets it when it is its turn.`)) }))) return;
       try {
         const res = await api("POST", "/v1/policy", byo ? { bundle: r.bundle_to_sign, signature: sig.value } : p);
-        app.data.invalidate(); toast(`Published serial ${res.serial}`); app.go("policy/history");
+        app.data.invalidate(); toast(`Published version ${res.serial}`); app.go("policy/history");
       } catch (e) { toast(e.message, true); }
     }, { cls: "primary", icon: "sign", disabled: !r.valid });
     const diff = r.diff.length ? h("div", { class: "diff", role: "region", "aria-label": "Changes" }, r.diff.map((d) => h("div", { class: "diff-sec" },
       h("div", { class: "diff-h" }, h("code", {}, `[${d.section}]`), pill(d.change, d.change === "removed" ? "bad" : d.change === "added" ? "ok" : "info")),
       d.keys.map((k) => [k.from !== undefined ? h("div", { class: "dl del" }, h("span", { class: "dm" }, "-"), `${k.key} = ${fmt(k.from)}`) : null,
         k.to !== undefined ? h("div", { class: "dl add" }, h("span", { class: "dm" }, "+"), `${k.key} = ${fmt(k.to)}`) : null,
-        k.from === undefined && k.to === undefined ? h("div", { class: "dl" }, h("span", { class: "dm" }, "~"), k.key) : null])))) : empty("No setting changes.");
-    drawer({ label: "Plan and diff", title: h("div", {}, h("h2", {}, "Plan & diff"), h("div", { class: "sub mono" }, `serial ${r.next_serial} · ${r.base_serial ? `vs ${r.base_serial}` : "first for this audience"}`)),
+        k.from === undefined && k.to === undefined ? h("div", { class: "dl" }, h("span", { class: "dm" }, "~"), k.key) : null])))) : empty("Nothing changes.");
+    drawer({ label: "Check and publish", title: h("div", {}, h("h2", {}, "Check and publish"), h("div", { class: "sub mono" }, `Version ${r.next_serial}, ${r.base_serial ? `compared with version ${r.base_serial}` : "the first for these computers"}`)),
       body: h("div", { class: "stack-y" },
         h("div", { class: "insp-sum" },
-          h("div", {}, h("span", { class: "lbl" }, "Reaches"), h("b", { class: "mono" }, `${r.matched_devices}/${r.total_devices}`)),
+          h("div", {}, h("span", { class: "lbl" }, "Computers"), h("b", { class: "mono" }, `${r.matched_devices}/${r.total_devices}`)),
           h("div", {}, h("span", { class: "lbl" }, "Signing"), pill(byo ? "Your key" : "This service", byo ? "warn" : "ok")),
           h("div", {}, h("span", { class: "lbl" }, "Result"), stat(r.valid ? "Valid" : "Has errors", r.valid ? "ok" : "bad"))),
         r.errors.map((m) => banner(m, "bad")), r.warnings.map((m) => banner(m, "warn")),
         diff,
-        r.rings.length ? h("div", {}, h("div", { class: "nav-cat" }, "Staged rollout"), h("ol", { class: "pipe compact" }, r.rings.map((g) => h("li", {}, h("b", {}, g.ring), h("span", { class: "sub" }, `${plural(g.devices, "computer")} · ${g.delay_hours ? `after ${g.delay_hours} h` : "immediately"}`))))) : null,
+        r.rings.length ? h("div", {}, h("div", { class: "nav-cat" }, "Order"), h("ol", { class: "pipe compact" }, r.rings.map((g) => h("li", {}, h("b", {}, g.ring), h("span", { class: "sub" }, `${plural(g.devices, "computer")} · ${g.delay_hours ? `after ${g.delay_hours} h` : "immediately"}`))))) : null,
         r.bundle_to_sign ? h("div", { class: "stack-y" }, h("p", {}, "This organisation signs its own policies. Sign this exact text with ", h("code", {}, "minisign -S -l"), ", then paste the signature."),
           h("div", { class: "cmd" }, h("div", { class: "cmd-h" }, h("span", {}, "Bundle to sign"), copyBtn(r.bundle_to_sign)), h("pre", {}, r.bundle_to_sign)), sig) : null,
         canPublish ? h("div", { class: "row end" }, pub) : null) });
   };
-  if (canPublish) app.actions(btn("Plan & diff", plan, { cls: "primary", icon: "sign" }));
-  return h("div", { class: "stack-y" }, canPublish ? null : banner("Your role can read policies but not publish them.", "warn"),
+  if (canPublish) app.actions(btn("Check and publish", plan, { cls: "primary", icon: "sign" }));
+  return h("div", { class: "stack-y" }, canPublish ? null : banner("Your role can read rules but not publish them.", "warn"),
     h("section", { class: "card target" },
-      h("div", { class: "target-l" }, h("span", { class: "lbl" }, "Editing"), base ? h("span", {}, "Based on ", tag(`serial ${base.serial}`), " ", h("span", { class: "sub" }, `published ${new Date(base.created_at).toLocaleDateString()}`)) : h("span", { class: "sub" }, "New policy for this audience")),
-      h("div", { class: "form-row" }, field("Audience", kind), grpF, hostF, field("Valid for (days)", ttl), field("Change description", desc))),
-    h("p", { class: "hint" }, "A computer uses the newest policy that targets it, as a whole; it is not merged with older ones. Switch a section on to include it."),
+      h("div", { class: "target-l" }, base ? h("span", {}, "Based on version ", tag(String(base.serial)), " ", h("span", { class: "sub" }, `published ${new Date(base.created_at).toLocaleDateString()}`)) : h("span", { class: "sub" }, "New rules for these computers")),
+      h("div", { class: "form-row" }, field("For", kind), grpF, hostF, field("Valid for (days)", ttl), field("What changes, for the history", desc))),
+    h("p", { class: "hint" }, "A computer follows the newest rules made for it, not a mix. Switch a part on to include it."),
     ed.el);
 }
 
@@ -96,30 +96,30 @@ async function groupsTab(app) {
   const gs = groupsOf(devs.filter((d) => d.status === "active"));
   for (const g of synced) if (!gs.has(g.name)) gs.set(g.name, []);
   const rows = [...gs.entries()].map(([g, ds]) => ({ g, n: ds.length, pol: pols.find((p) => p.targets.includes(`group:${g}`)) })).sort((a, b) => a.g.localeCompare(b.g));
-  return card("Permissions per group", { icon: "users", count: rows.length, flush: !!rows.length, sub: "A group's policy applies to its computers instead of the all-computers policy." },
+  return card("Rules per group", { icon: "users", count: rows.length, flush: !!rows.length, sub: "A group's own rules replace the rules for every computer." },
     table([{ head: "Group", cell: (r) => h("strong", {}, r.g), sort: (r) => r.g }, { head: "Computers", cell: (r) => r.n, num: true, sort: (r) => r.n },
-      { head: "Its policy", cell: (r) => r.pol ? h("span", {}, tag(`serial ${r.pol.serial}`), " ", ts(r.pol.created_at)) : pill("Uses the all-computers policy") },
+      { head: "Its rules", cell: (r) => r.pol ? h("span", {}, tag(`version ${r.pol.serial}`), " ", ts(r.pol.created_at)) : pill("Same as every computer") },
       { head: "", cls: "act", cell: (r) => app.can("policy.publish") ? h("a", { class: "btn sm", href: `#/policy?group=${encodeURIComponent(r.g)}` }, r.pol ? "Edit" : "Create", icon("chevron")) : null }],
-    rows, { label: "Groups", empty: "No groups yet. Give computers a group in Users & groups." }));
+    rows, { label: "Groups", empty: "No groups yet. Give a computer a group on its own page." }));
 }
 
 async function historyTab(app) {
-  if (!app.can("policy.read")) return banner("Your role cannot read published policies.", "warn");
+  if (!app.can("policy.read")) return banner("Your role can't read rules.", "warn");
   const list = await app.data.policies();
   const open = async (p) => {
     try {
       const b = await app.data.bundle(p.serial);
-      drawer({ label: `Policy serial ${p.serial}`, title: h("div", {}, h("h2", {}, `Serial ${p.serial}`), h("div", { class: "sub" }, p.targets.join(", ") || "Every computer")),
+      drawer({ label: `Version ${p.serial}`, title: h("div", {}, h("h2", {}, `Version ${p.serial}`), h("div", { class: "sub" }, p.targets.join(", ") || "Every computer")),
         body: h("div", { class: "stack-y" },
-          h("div", { class: "cmd" }, h("div", { class: "cmd-h" }, h("span", {}, "Signed bundle"), copyBtn(JSON.stringify(b.doc, null, 2))), h("pre", {}, JSON.stringify(b.doc, null, 2))),
-          h("div", { class: "cmd" }, h("div", { class: "cmd-h" }, h("span", {}, "Minisign signature"), copyBtn(String(b.signature))), h("pre", {}, String(b.signature)))) });
+          h("div", { class: "cmd" }, h("div", { class: "cmd-h" }, h("span", {}, "Exactly what computers get"), copyBtn(JSON.stringify(b.doc, null, 2))), h("pre", {}, JSON.stringify(b.doc, null, 2))),
+          h("div", { class: "cmd" }, h("div", { class: "cmd-h" }, h("span", {}, "Signature (minisign)"), copyBtn(String(b.signature))), h("pre", {}, String(b.signature)))) });
     } catch (e) { toast(e.message, true); }
   };
-  return card("Published policies", { icon: "archive", count: list.length, flush: !!list.length, sub: "Every bundle is signed; select one to inspect it and its signature." },
-    table([{ head: "Serial", cell: (p) => tag(String(p.serial)), sort: (p) => p.serial }, { head: "Audience", cell: (p) => p.targets.length ? h("span", { class: "tags" }, p.targets.map((x) => h("span", { class: "gtag" }, x))) : "Every computer" },
+  return card("Published rules", { icon: "archive", count: list.length, flush: !!list.length, sub: "Every version is signed. Open one to see exactly what computers get." },
+    table([{ head: "Version", cell: (p) => tag(String(p.serial)), sort: (p) => p.serial }, { head: "For", cell: (p) => p.targets.length ? h("span", { class: "tags" }, p.targets.map((x) => h("span", { class: "gtag" }, x))) : "Every computer" },
       { head: "Description", cell: (p) => h("span", { class: "sub" }, p.description || "-") },
       { head: "Published", cell: (p) => ts(p.created_at), sort: (p) => p.created_at }, { head: "By", cell: (p) => p.created_by },
       { head: "Valid until", cell: (p) => h("span", { class: "mono" }, new Date(p.expires).toLocaleDateString()) },
-      { head: "", cls: "act", cell: (p) => btn("Inspect", () => open(p), { cls: "sm ghost" }) }],
+      { head: "", cls: "act", cell: (p) => btn("Open", () => open(p), { cls: "sm ghost" }) }],
     list, { label: "Published policies", empty: "Nothing published yet.", onRow: open }));
 }

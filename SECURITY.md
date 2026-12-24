@@ -2,7 +2,7 @@
 
 ## Scope
 
-This repository holds **Obuntu Cloud** and the **Enterprise Center** web console (both the Cloudflare Workers + D1 service and the self-hosted Node + SQLite `obuntu-console` package). Obuntu OS works 100% standalone without this service; no computer contacts Obuntu Cloud unless an administrator explicitly enrols it with a one-time join code.
+This repository holds **Obuntu Cloud** and its web console (both the Cloudflare Workers + D1 service and the self-hosted Node + SQLite `obuntu-console` package). Obuntu OS works 100% standalone without this service; no computer contacts Obuntu Cloud unless an administrator explicitly enrols it with a one-time join code.
 
 ## Security Guarantees
 

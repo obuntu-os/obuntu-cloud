@@ -7,6 +7,9 @@ import { makeWorld, newTenant, ISS } from "./helpers.ts";
 import { randomId } from "../src/crypto.ts";
 
 const ORIGIN = "https://cloud.example.com";
+// pages refresh themselves; those timers must not keep this process running
+const realTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((f: () => void, ms = 0, ...a: []) => { const t = realTimeout(f, ms, ...a); if (ms >= 1000) t.unref(); return t; }) as typeof setTimeout;
 
 class TextNode { data: string; constructor(d: string) { this.data = d; } get textContent() { return this.data; } }
 class El {
@@ -76,11 +79,11 @@ test("the whole console renders from real API data, for an owner and an auditor"
     const settle = async () => { for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 5)); };
     await settle();
     const text = () => root.textContent.replace(/\s+/g, " ");
-    assert.match(text(), /Enterprise Center/, role);
+    assert.match(text(), /Obuntu Cloud/, role);
     assert.match(text(), new RegExp(`${sub}@example.com . ${role}`), "shows who and which role");
-    const nav = root.find((e) => e.tag === "a" && e.attrs.href?.startsWith("#/") && e.parent?.tag === "li");
-    assert.equal(nav.length, 11, "eleven sections in the navigation");
-    assert.equal(mod.NAV.length, 12);
+    const nav = root.find((e) => e.tag === "a" && e.attrs.href?.startsWith("#/") && e.parent?.parent?.className === "nav-group");
+    assert.equal(nav.length, 10, "ten pages in the menu");
+    assert.equal(mod.NAV.length, 11);
     for (const [id, label] of mod.NAV as [string, string][]) {
       loc.hash = `#/${id}`;
       for (const f of listeners.hashchange ?? []) await f();
@@ -93,14 +96,14 @@ test("the whole console renders from real API data, for an owner and an auditor"
       // the hostile hostname is only ever text, never a node
       assert.equal(root.find((e) => e.tag === "img" && e.attrs.src === "x").length, 0);
       if (id === "devices") assert.match(main.textContent, /<img src=x onerror=alert\(1\)>/);
-      if (id === "policy") assert.equal(/can read policies but not publish/.test(main.textContent), role !== "owner", `${role}: read-only notice`);
+      if (id === "policy") assert.equal(/can read rules but not publish/.test(main.textContent), role !== "owner", `${role}: read-only notice`);
     }
     loc.hash = "#/policy"; for (const f of listeners.hashchange ?? []) await f(); await settle();
     assert.match(text(), /Administrator/, "permissions editor shows the three roles");
     assert.match(text(), /Approved help-desk actions/);
     assert.match(text(), /Install and remove apps/);
     loc.hash = "#/policy/groups"; for (const f of listeners.hashchange ?? []) await f(); await settle();
-    assert.match(text(), /Permissions per group|Group Computers/);
+    assert.match(text(), /Rules per group|Group Computers/);
     loc.hash = "#/support"; for (const f of listeners.hashchange ?? []) await f(); await settle();
     assert.equal(/Lock the screen/.test(text()), role === "owner");
   }

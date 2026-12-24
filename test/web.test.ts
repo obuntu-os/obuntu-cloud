@@ -222,3 +222,12 @@ test("console files: no external URLs, no inline handlers, no innerHTML, nothing
   assert.match(wr, /^main = "src\/worker.ts"/m);
   assert.doesNotMatch(wr, /^\s*(account_id|zone_id)\s*=/m);
 });
+
+test("sign-in answers to its own address only; localhost and 127.0.0.1 are one place on a local copy", async () => {
+  const at = async (url: string, origin: string) => { const s = await site({ PUBLIC_URL: url }); return (await s.web(new Request(url + "/console/auth/password", { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ email: "a@example.com", password: "x" }) }))).status; };
+  assert.equal(await at("http://127.0.0.1:8787", "http://localhost:8787"), 401);
+  assert.equal(await at("http://127.0.0.1:8787", "http://localhost:9999"), 403);
+  assert.equal(await at("http://127.0.0.1:8787", "https://evil.example"), 403);
+  assert.equal(await at(ORIGIN, "http://localhost"), 403);
+  assert.equal(await at(ORIGIN, ORIGIN), 401);
+});

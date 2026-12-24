@@ -1,9 +1,11 @@
 // First-time data for a self-hosted console: the master key file, the organisation (one tenant) with
 // its policy-signing key, and optionally an invited first administrator. Idempotent.
-//   node selfhost/setup.ts --db FILE --key-file FILE --org NAME [--owner-email E --issuer URL]
+//   node selfhost/setup.ts --db FILE --key-file FILE --org NAME [--owner-email E [--issuer URL]]
+// With an owner e-mail and no issuer the owner gets a built-in account: `invite` is a one-time link token to choose a password.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { b64, minisignFingerprint, newSigningKey, randomBytes, randomId, wrapKey } from "../src/crypto.ts";
+import { ACCOUNT_ISSUER, createInvite } from "../src/accounts.ts";
 import { openDb } from "./d1.ts";
 
 function arg(name: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : undefined; }
@@ -22,6 +24,11 @@ export async function setupData(o: { db: string; keyFile: string; org: string; m
       .bind(id, o.org, Date.now(), "service", k.pubLine, await wrapKey(master, k.pkcs8, id)).run();
     t = { id, name: o.org, signing_pub: k.pubLine }; created = true;
   }
+  let invite: string | undefined;
+  if (o.ownerEmail && !o.issuer) {
+    const owner = await db.prepare("SELECT id FROM admins WHERE tenant_id=? AND issuer=? AND role='owner'").bind(t.id, ACCOUNT_ISSUER).first();
+    if (!owner) invite = (await createInvite({ env: { DB: db, MASTER_KEY: master, OIDC_ISSUERS: "[]" }, now: Date.now(), fetchJwks: async () => ({}) }, t.id, "setup", { email: o.ownerEmail, role: "owner", ttl_days: 1 })).token;
+  }
   if (o.ownerEmail && o.issuer) {
     const email = o.ownerEmail.toLowerCase();
     if (!/^[^\s@]{1,64}@[^\s@]{1,190}$/.test(email)) throw new Error("the owner e-mail is not valid");
@@ -29,13 +36,13 @@ export async function setupData(o: { db: string; keyFile: string; org: string; m
     if (!has) await db.prepare("INSERT INTO admins (id, tenant_id, issuer, sub, email, role, created_at) VALUES (?,?,?,?,?,?,?)")
       .bind(randomId(), t.id, o.issuer, null, email, "owner", Date.now()).run();
   }
-  const out = { tenant_id: t.id, name: t.name, created, fingerprint: await minisignFingerprint(t.signing_pub) };
+  const out = { tenant_id: t.id, name: t.name, created, fingerprint: await minisignFingerprint(t.signing_pub), ...(invite ? { invite } : {}) };
   db.raw.close();
   return out;
 }
 
 if (import.meta.main) {
   const db = arg("db"), keyFile = arg("key-file"), org = arg("org");
-  if (!db || !keyFile || !org) { console.error("usage: setup.ts --db FILE --key-file FILE --org NAME [--owner-email E --issuer URL]"); process.exit(2); }
+  if (!db || !keyFile || !org) { console.error("usage: setup.ts --db FILE --key-file FILE --org NAME [--owner-email E [--issuer URL]]"); process.exit(2); }
   console.log(JSON.stringify(await setupData({ db, keyFile, org, ownerEmail: arg("owner-email"), issuer: arg("issuer") })));
 }

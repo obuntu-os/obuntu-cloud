@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""obuntu-deployd: runs apps, databases and services on this server for Obuntu Cloud.
+
+It only connects outwards (HTTPS) and needs nothing but Python 3, Podman and git. Every job is a structured
+description; this program builds argument lists from it and never passes anything from Cloud to a shell here.
+State: $OBUNTU_DEPLOYD_STATE (default /var/lib/obuntu-deployd).
+
+    obuntu-deployd join --url https://cloud.example.com --code obj_...
+    obuntu-deployd run
+"""
+import argparse, json, os, pathlib, platform, random, re, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
+import urllib.error, urllib.parse, urllib.request
+
+VERSION = "1.0"
+STATE = pathlib.Path(os.environ.get("OBUNTU_DEPLOYD_STATE", "/var/lib/obuntu-deployd"))
+CONFIG, DATA = STATE / "config.json", STATE / "state.json"
+PROXY = os.environ.get("OBUNTU_DEPLOYD_PROXY", "obuntu-proxy")
+PROXY_IMAGE = "docker.io/library/caddy:2-alpine"
+KEEP_IMAGES, START_WAIT = 5, 150
+stopping = threading.Event()
+
+
+class Failed(Exception):
+    """A problem to show to the person, in plain words."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+def write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.replace(tmp, path)
+
+
+def run(args, timeout=120, check=True, **kw):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=kw.pop("stdin", subprocess.DEVNULL), **kw)
+    if check and r.returncode:
+        raise Failed((r.stderr or r.stdout).strip().splitlines()[-1][:300] if (r.stderr or r.stdout).strip() else f"{args[0]} {args[1]} failed")
+    return r
+
+
+def podman(*args, **kw):
+    return run(["podman", *args], **kw)
+
+
+# ---------- talking to Cloud ----------
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):                       # a redirect could carry the token elsewhere
+        return None
+
+
+class Cloud:
+    def __init__(self, url, token=None):
+        self.url, self.token = url.rstrip("/"), token
+        self.open = urllib.request.build_opener(NoRedirect).open
+
+    def post(self, path, body, timeout=30):
+        h = {"content-type": "application/json", "user-agent": f"obuntu-deployd/{VERSION}"}
+        if self.token:
+            h["authorization"] = f"Bearer {self.token}"
+        with self.open(urllib.request.Request(self.url + path, json.dumps(body).encode(), h, method="POST"), timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+
+
+def has_dns():
+    """Containers find each other by name through aardvark-dns, which Ubuntu does not always install."""
+    r = podman("info", "--format", "{{.Host.NetworkBackendInfo.DNS.Path}}", check=False)
+    return r.returncode == 0 and "aardvark" in r.stdout
+
+
+def check_url(url, allow_http):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme == "https" or (u.scheme == "http" and (allow_http or u.hostname in ("127.0.0.1", "localhost", "::1"))):
+        return url
+    sys.exit("The address must start with https://. The token would otherwise travel unprotected.")
+
+
+# ---------- facts about this server ----------
+_cpu = [None]
+
+
+def facts(cfg):
+    out = {"version": VERSION, "hostname": socket.gethostname(), "arch": platform.machine(), "cpus": os.cpu_count() or 1,
+           "http_port": cfg.get("http_port", 80), "https_port": cfg.get("https_port", 443), "podman": cfg.get("podman", "")}
+    try:
+        rel = platform.freedesktop_os_release()
+        out["os"] = rel.get("PRETTY_NAME", "Linux")
+        mem = dict(re.findall(r"^(\w+):\s+(\d+)", pathlib.Path("/proc/meminfo").read_text(), re.M))
+        out["mem_total"], out["mem_used"] = int(mem["MemTotal"]) * 1024, (int(mem["MemTotal"]) - int(mem["MemAvailable"])) * 1024
+        d = shutil.disk_usage(STATE)
+        out["disk_total"], out["disk_used"] = d.total, d.used
+        out["load"], out["uptime"] = os.getloadavg()[0], float(pathlib.Path("/proc/uptime").read_text().split()[0])
+        t = [int(x) for x in pathlib.Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+        now = (sum(t), t[3] + t[4])
+        if _cpu[0] and now[0] > _cpu[0][0]:
+            out["cpu_pct"] = round(100 * (1 - (now[1] - _cpu[0][1]) / (now[0] - _cpu[0][0])), 1)
+        _cpu[0] = now
+    except (OSError, KeyError, ValueError):
+        pass
+    return out
+
+
+# ---------- the log of one job ----------
+class Log:
+    def __init__(self, cloud, job):
+        self.cloud, self.id, self.buf, self.seq, self.lock = cloud, job["id"], [], 0, threading.Lock()
+        self.mask = sorted((m for m in job.get("mask", []) if m), key=len, reverse=True)
+        self.cancelled, self.proc, self.done = False, None, threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def __call__(self, line):
+        for m in self.mask:
+            line = line.replace(m, "••••••")
+        with self.lock:
+            self.buf.append(line.rstrip("\n"))
+
+    def _send(self):
+        with self.lock:
+            text, size = [], 0
+            while self.buf and size < 60000:
+                text.append(self.buf.pop(0)[:8000])
+                size += len(text[-1].encode()) + 1
+        body = {"seq": self.seq, "text": "\n".join(text)} if text else {}
+        for n in range(6):
+            try:
+                r = self.cloud.post(f"/v1/agent/jobs/{self.id}/log", body)
+                break
+            except (OSError, ValueError):
+                if n == 5:
+                    return
+                time.sleep(1 + n)
+        if text:
+            self.seq += 1
+        if r.get("cancelled") and not self.cancelled:
+            self.cancelled = True
+            p = self.proc
+            if p and p.poll() is None:
+                p.terminate()
+
+    def _loop(self):
+        last = 0
+        while not self.done.wait(0.8):
+            if self.buf or time.monotonic() - last > 5:
+                self._send()
+                last = time.monotonic()
+
+    def close(self):
+        self.done.set()
+        self.thread.join(20)
+        while self.buf:
+            self._send()
+
+    def check(self):
+        if self.cancelled:
+            raise Cancelled()
+
+    def stream(self, args, what, timeout=3600, **kw):
+        """Run a command and send its output line by line."""
+        self.check()
+        self.proc = p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors="replace", **kw)
+        killer = threading.Timer(timeout, p.kill)
+        killer.start()
+        try:
+            for line in p.stdout:
+                self(line)
+            code = p.wait()
+        finally:
+            killer.cancel()
+            self.proc = None
+        self.check()
+        if code:
+            raise Failed(f"{what} failed. The log shows why.")
+
+
+# ---------- building an app from its source ----------
+def inside(root, *parts):
+    p = root.joinpath(*[x for x in parts if x]).resolve()
+    if p != root.resolve() and root.resolve() not in p.parents:
+        raise Failed("A path in the settings points outside the repository.")
+    return p
+
+
+def shell(cmd):
+    return json.dumps(["sh", "-c", cmd])
+
+
+def start_line(cmd):
+    """The app itself must replace the shell, so that it is told to stop; steps before it (a && b) still run first."""
+    *before, last = cmd.split("&&")
+    if re.search(r"[;|&()]", cmd.replace("&&", "")) or not last.strip() or re.match(r"\s*(exec|cd|export|\w+=)\b", last):
+        return shell(cmd)
+    return shell("&&".join([*before, (" " if before else "") + "exec " + last.strip()]))
+
+
+STATIC_CADDY = """:{$PORT:80} {
+	root * /srv
+	encode gzip
+	header -Server
+	try_files {path} {path}.html {path}/index.html%s
+	file_server
+}
+"""
+
+
+def recipe(src, b, args, log):
+    """Write a Containerfile for a repository that has none. Returns its text and extra files."""
+    has = lambda n: (src / n).exists()
+    argl = "".join(f"ARG {a}\n" for a in args)
+    pub, build, start = b.get("publish_dir"), b.get("build_command"), b.get("start_command")
+
+    def static(folder, base="", spa=False):
+        return base + f"FROM {PROXY_IMAGE}\nCOPY obuntu.Caddyfile /etc/caddy/Caddyfile\nCOPY {'--from=build ' if base else ''}{json.dumps([folder, '/srv/'])}\n", {"obuntu.Caddyfile": STATIC_CADDY % (" /index.html" if spa else "")}
+
+    if b.get("type") == "static" and not build and not has("package.json"):
+        if not inside(src, pub).is_dir():
+            raise Failed(f"The folder {pub} is not in the repository.")
+        return static((pub or ".") + "/")
+    if has("package.json"):
+        try:
+            pkg = json.loads((src / "package.json").read_text())
+        except ValueError:
+            raise Failed("package.json is not valid JSON.")
+        scripts = pkg.get("scripts") or {}
+        pm = "pnpm" if has("pnpm-lock.yaml") else "yarn" if has("yarn.lock") else "npm"
+        install = {"npm": "npm ci" if has("package-lock.json") else "npm install", "pnpm": "corepack enable && pnpm install --frozen-lockfile", "yarn": "corepack enable && yarn install"}[pm]
+        node = "22"
+        m = re.search(r"\d+", str((pkg.get("engines") or {}).get("node", "")))
+        if m and 18 <= int(m[0]) <= 26:
+            node = m[0]
+        build = build or (f"{pm} run build" if "build" in scripts else None)
+        log(f"Found a Node.js app ({pm}, Node {node})")
+        head = f"FROM docker.io/library/node:{node}-alpine{{}}\nWORKDIR /app\nENV CI=1\n{argl}COPY . .\nRUN {shell(install)}\n" + (f"RUN {shell(build)}\n" if build else "")
+        if b.get("type") == "static" or (build and not start and "start" not in scripts):
+            log("It has no start command, so the folder it builds is served as a website")
+            look = f'"{pub}"' if pub else "dist build out dist/*/browser dist/* .output/public public ."
+            pick = f'for d in {look}; do if [ -f "$d/index.html" ]; then echo "Serving $d"; cp -r "$d" /obuntu-site; exit 0; fi; done; echo "The build made no index.html in {pub or "the usual folders"}. Fill in the built website folder in Settings."; exit 1'
+            return static("/obuntu-site/", head.format(" AS build") + f"RUN {shell(pick)}\n", spa=True)
+        if not start and "start" not in scripts:
+            raise Failed('package.json has no "start" script. Add one, or fill in the start command in Settings.')
+        return head.format("") + f"ENV NODE_ENV=production HOST=0.0.0.0 HOSTNAME=0.0.0.0\nCMD {start_line(start or f'{pm} start')}\n", {}
+    if has("requirements.txt") or has("pyproject.toml"):
+        log("Found a Python app")
+        if not start and has("Procfile"):
+            m = re.search(r"^web:\s*(.+)$", (src / "Procfile").read_text(errors="replace"), re.M)
+            start = m[1].strip() if m else None
+        if not start:
+            f = next((n for n in ("main.py", "app.py", "server.py") if has(n)), None)
+            if not f:
+                raise Failed("I can't tell how this Python app starts. Fill in the start command in Settings, for example: gunicorn app:app -b 0.0.0.0:$PORT")
+            start = f"python {f}"
+        dep = "pip install --no-cache-dir -r requirements.txt" if has("requirements.txt") else "pip install --no-cache-dir ."
+        return (f"FROM docker.io/library/python:3.13-slim\nWORKDIR /app\nENV PYTHONUNBUFFERED=1 HOST=0.0.0.0\n{argl}COPY . .\nRUN {shell(dep)}\n"
+                + (f"RUN {shell(build)}\n" if build else "") + f"CMD {start_line(start)}\n"), {}
+    if has("go.mod"):
+        log("Found a Go app")
+        return (f"FROM docker.io/library/golang:1-alpine AS build\nWORKDIR /app\nENV CGO_ENABLED=0 GOTOOLCHAIN=auto\n{argl}COPY . .\nRUN {shell(build or 'go build -o /out/app .')}\n"
+                f"FROM docker.io/library/alpine:3\nRUN apk add --no-cache ca-certificates tzdata\nWORKDIR /app\nCOPY --from=build /app /app\nCOPY --from=build /out/app /usr/local/bin/app\nCMD {start_line(start or 'app')}\n"), {}
+    if has("index.html") or (pub and inside(src, pub, "index.html").exists()):
+        log("Found a website without a build step")
+        return static((pub or ".") + "/")
+    raise Failed("I can't tell how to build this. Add a Dockerfile, or choose the folder the app is in.")
+
+
+RISKY = re.compile(r"^(PATH|HOME|USER|TMPDIR|SHELL|LD_.*|XDG_.*|CONTAINERS?_.*|DOCKER_.*|PODMAN_.*|BUILDAH_.*|STORAGE_.*|SSL_.*|.*_PROXY|.*_proxy|GO.*|NOTIFY_SOCKET|LISTEN_.*|DBUS_.*)$")
+
+
+class Vars:
+    """Hands variables to podman without showing them in the process list."""
+    def __init__(self, env, flag):
+        self.args, self.env, self.file = [], dict(os.environ), None
+        plain = {k: v for k, v in env.items() if "\n" not in v and "\r" not in v}
+        if plain:
+            fd, self.file = tempfile.mkstemp(dir=STATE)
+            with os.fdopen(fd, "w") as f:
+                f.writelines(f"{k}={v}\n" for k, v in plain.items())
+            self.args.append(f"--{flag}-file={self.file}")
+        for k, v in env.items():
+            if k in plain:
+                continue
+            if RISKY.match(k):                            # must not reach podman itself
+                self.args.append(f"--{flag}={k}={v}")
+            else:
+                self.env[k] = v
+                self.args.append(f"--{flag}={k}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        if self.file:
+            os.unlink(self.file)
+
+
+# ---------- everything that happens on this server ----------
+class Host:
+    def __init__(self, cfg, cloud):
+        self.cfg, self.cloud = cfg, cloud
+        self.lock, self.proxy_lock, self.locks = threading.RLock(), threading.Lock(), {}
+        self.busy = {}
+        self.data = json.loads(DATA.read_text()) if DATA.exists() else {}
+        self.proxy_error, self.stats, self.stats_at, self.seen, self.seen_at = "", {}, 0, [], 0
+
+    def save(self):
+        with self.lock:
+            write_private(DATA, json.dumps(self.data))
+
+    def res_lock(self, rid):
+        with self.lock:
+            return self.locks.setdefault(rid, threading.Lock())
+
+    # ----- proxy: web addresses and HTTPS certificates -----
+    def network(self, name):
+        if podman("network", "exists", name, check=False).returncode:
+            podman("network", "create", "--label", "obuntu=1", name)
+
+    def proxy(self, log=None):
+        r = podman("inspect", "-f", "{{.State.Running}}", PROXY, check=False)
+        if r.returncode == 0 and r.stdout.strip() == "true":
+            return
+        if log:
+            log("Starting the web proxy")
+        podman("rm", "-f", "--ignore", PROXY)
+        self.network(PROXY)
+        self.caddyfile()
+        ports = [f"{self.cfg.get('http_port', 80)}:80", f"{self.cfg.get('https_port', 443)}:443", f"{self.cfg.get('https_port', 443)}:443/udp"]
+        r = podman("run", "-d", "--name", PROXY, "--label", "obuntu=1", "--restart", "unless-stopped", "--network", PROXY, *[f"--publish={p}" for p in ports],
+                   "-v", f"{STATE / 'proxy'}:/etc/caddy:ro", "-v", f"{PROXY}-data:/data", PROXY_IMAGE, timeout=600, check=False)
+        if r.returncode:
+            podman("rm", "-f", "--ignore", PROXY)
+            why = (r.stderr.strip().splitlines() or ["no reason given"])[-1][:240]
+            if re.search(r"address already in use|bind:|rootlessport", why):
+                raise Failed(f"The web proxy can't start: another program on this server uses port {self.cfg.get('http_port', 80)} or {self.cfg.get('https_port', 443)}.")
+            raise Failed("The web proxy can't start: " + why)
+        for net in {x["network"] for x in self.data.values()}:
+            podman("network", "connect", net, PROXY, check=False)
+
+    def join_proxy(self, net):
+        nets = json.loads(podman("inspect", "-f", "{{json .NetworkSettings.Networks}}", PROXY).stdout or "{}")
+        if net not in nets:
+            podman("network", "connect", net, PROXY)
+
+    def caddyfile(self):
+        out = ["{\n\tadmin localhost:2019\n}\n"]
+        with self.lock:
+            for x in self.data.values():
+                if x.get("upstream") and x.get("desired") == "running":
+                    for r in x.get("routes", []):
+                        out.append(f"{'https' if r['https'] else 'http'}://{r['host']} {{\n\tencode gzip\n\treverse_proxy {x['upstream']}\n}}\n")
+        out.append(':80 {\n\trespond "There is no app at this address." 404\n}\n')
+        d = STATE / "proxy"
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+        tmp = d / ".new"
+        tmp.write_text("\n".join(out))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, d / "Caddyfile")
+
+    def reload(self):
+        with self.proxy_lock:
+            self.caddyfile()
+            r = podman("exec", PROXY, "caddy", "reload", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile", check=False)
+            if r.returncode:
+                raise Failed("The web proxy did not accept the new addresses: " + (r.stderr.strip().splitlines() or ["?"])[-1][:200])
+
+    # ----- containers -----
+    def volume(self, rid, name):
+        return f"obx-{rid[:12]}-{name}"
+
+    def start_one(self, spec, c, image, cname, log):
+        vols = []
+        for v in c.get("volumes", []):
+            vol = self.volume(spec["id"], v["name"])
+            if podman("volume", "exists", vol, check=False).returncode:
+                podman("volume", "create", "--label", f"obuntu.resource={spec['id']}", vol)
+            vols += ["-v", f"{vol}:{v['path']}"]
+        alias = [f"alias={spec['slug']}-{c['name']}"] + ([f"alias={spec['slug']}"] if c["main"] else [])
+        args = ["podman", "run", "-d", "--name", cname, "--label", f"obuntu.resource={spec['id']}", "--label", f"obuntu.part={c['name']}", "--label", f"obuntu.main={int(c['main'])}",
+                "--restart", "unless-stopped", "--network", f"{spec['network']}:{','.join(alias)}", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--log-driver", "k8s-file", "--log-opt", "max-size=20mb", "--pull", "never", *vols]
+        if c.get("memory_mb"):
+            args += ["--memory", f"{int(c['memory_mb'])}m"]
+        with Vars(c.get("env", {}), "env") as v:
+            r = run(args + v.args + [image, *(c.get("command") or [])], env=v.env, check=False, timeout=180)
+        if r.returncode:
+            raise Failed(f"{c['name']} did not start: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+
+    def tail(self, cname, log, n=40):
+        r = subprocess.run(["podman", "logs", "--tail", str(n), cname], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30)
+        for line in r.stdout.splitlines():
+            log("  " + line)
+
+    def wait_ready(self, cname, c, log):
+        port, path = c.get("port"), c.get("health_path")
+        log(f"Waiting until it answers on port {port}" + (f" at {path}" if path else ""))
+        end, good = time.monotonic() + START_WAIT, 0
+        probe = ["wget", "-q", "-T", "4", "-O", "/dev/null", f"http://{cname}:{port}{path}"] if path else ["nc", "-z", "-w", "3", cname, str(port)]
+        while time.monotonic() < end:
+            log.check()
+            st = json.loads(podman("inspect", "-f", "{{json .State}}", cname).stdout)
+            n = int(podman("inspect", "-f", "{{.RestartCount}}", cname).stdout.strip() or 0)
+            if st["Status"] in ("exited", "dead") or n > 2:
+                log("It stopped right after starting. Its last lines:")
+                self.tail(cname, log)
+                raise Failed("The app stopped right after starting. The log shows why.")
+            if podman("exec", PROXY, *probe, check=False, timeout=20).returncode == 0:
+                good += 1
+                if good >= 2:
+                    return
+            else:
+                good = 0
+            stopping.wait(1)
+        self.tail(cname, log)
+        raise Failed(f"The app did not answer on port {port} within {START_WAIT} seconds. Check the port in Settings, and that the app listens on 0.0.0.0.")
+
+    def bring_up(self, spec, images, jid, log):
+        """Start the new version, move the address over, then remove the old one. Puts the old one back if the new one fails."""
+        rid = spec["id"]
+        old = self.data.get(rid, {})
+        old_c = [x for x in old.get("containers", []) if podman("container", "exists", x, check=False).returncode == 0]
+        self.network(spec["network"])
+        self.proxy(log)
+        self.join_proxy(spec["network"])
+        swap = len(spec["containers"]) > 1 or any(c.get("volumes") for c in spec["containers"])
+        new = {c["name"]: f"obx-{spec['slug']}-{c['name']}-{rid[:6]}-{jid[:6]}" for c in spec["containers"]}
+        try:
+            if swap and old_c:                            # two copies must not write to the same storage
+                log("Stopping the running version, because it has its own storage")
+                podman("stop", "-t", "20", *old_c, check=False, timeout=180)
+            for c in spec["containers"]:
+                log(f"Starting {c['name']}")
+                podman("rm", "-f", "--ignore", new[c["name"]])
+                self.start_one(spec, c, images[c["name"]], new[c["name"]], log)
+                if not c["main"] and c.get("port"):      # the next part needs this one, a database for example
+                    self.wait_ready(new[c["name"]], c, log)
+            main = next(c for c in spec["containers"] if c["main"])
+            self.wait_ready(new[main["name"]], main, log)
+            with self.lock:
+                self.data[rid] = {"slug": spec["slug"], "network": spec["network"], "kind": spec["kind"], "containers": list(new.values()), "main": new[main["name"]], "images": images,
+                                  "routes": spec["routes"], "upstream": f"{new[main['name']]}:{main['port']}" if spec["kind"] != "database" else None, "desired": "running"}
+            if spec["routes"] or old.get("routes"):
+                self.reload()
+            self.save()
+        except BaseException:
+            podman("rm", "-f", "-t", "5", "--ignore", *new.values(), check=False, timeout=120)
+            with self.lock:
+                if old:
+                    self.data[rid] = old
+                else:
+                    self.data.pop(rid, None)
+            self.save()
+            if old_c and old.get("desired") == "running":
+                log("Putting the previous version back")
+                podman("start", *old_c, check=False, timeout=120)
+            try:
+                self.reload()
+            except (Failed, OSError, subprocess.SubprocessError):
+                pass
+            raise
+        if old_c:
+            log("Removing the previous version")
+            podman("rm", "-f", "-t", "20", "--ignore", *old_c, check=False, timeout=180)
+
+    # ----- jobs -----
+    def deploy(self, job, log):
+        spec, rid, result = job["spec"], job["spec"]["id"], {}
+        work = STATE / "builds" / job["id"]
+        images = {}
+        try:
+            for c in spec["containers"]:
+                if c.get("build") is not None:
+                    images[c["name"]] = self.build(spec, c, work, job["id"], log, result)
+                else:
+                    img = c["image"]
+                    if not img.startswith("localhost/"):
+                        log(f"Downloading {img}")
+                        log.stream(["podman", "pull", "--quiet", img], "Downloading the image", timeout=1800)
+                    elif podman("image", "exists", img, check=False).returncode:
+                        raise Failed("That version is no longer on this server. Deploy again instead.")
+                    images[c["name"]] = img
+                    if c["main"] and spec["kind"] == "app":
+                        d = podman("image", "inspect", "-f", "{{json .RepoDigests}}", img, check=False)
+                        digests = json.loads(d.stdout or "[]") if d.returncode == 0 else []
+                        result["image"] = digests[0] if digests and not img.startswith("localhost/") else img
+            if job.get("commit"):
+                result["commit"] = job["commit"]
+            self.bring_up(spec, images, job["id"], log)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self.prune_images(rid)
+        where = []
+        for r in spec["routes"]:
+            port, usual = (self.cfg.get("https_port", 443), 443) if r["https"] else (self.cfg.get("http_port", 80), 80)
+            where.append(f"{'https' if r['https'] else 'http'}://{r['host']}" + (f":{port}" if port != usual else ""))
+        log("Done. It is running" + (f" at {', '.join(where)}" if where else ""))
+        return result
+
+    def build(self, spec, c, work, jid, log, result):
+        git, b, root = spec["git"], c["build"], work / "src"
+        work.mkdir(parents=True, mode=0o700)
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_LFS_SKIP_SMUDGE": "1"}
+        if git.get("token"):
+            ask = work / "askpass"
+            ask.write_text('#!/bin/sh\ncase "$1" in Username*) echo oauth2;; *) printf "%s\\n" "$OBUNTU_GIT_TOKEN";; esac\n')
+            ask.chmod(0o700)
+            env.update(GIT_ASKPASS=str(ask), OBUNTU_GIT_TOKEN=git["token"])
+        log(f"Getting {git['url']} ({git['branch']})")
+        try:
+            log.stream(["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.symlinks=true", "clone", "--quiet", "--depth", "1", "--single-branch", "--branch", git["branch"], "--", git["url"], str(root)], "Getting the code", timeout=900, env=env)
+        except Failed:
+            raise Failed(f"The code could not be fetched. Check the address and that the branch {git['branch']} exists. A private repository needs an access token.")
+        head = run(["git", "-C", str(root), "log", "-1", "--format=%H%n%s"]).stdout.split("\n")
+        result["commit"], result["commit_message"] = head[0], head[1][:200]
+        log(f"Version {head[0][:7]}: {head[1]}")
+        shutil.rmtree(root / ".git", ignore_errors=True)
+        src = inside(root, git.get("dir"))
+        if not src.is_dir():
+            raise Failed(f"The folder {git['dir']} is not in the repository.")
+        df = None
+        if b.get("dockerfile"):
+            df = inside(src, b["dockerfile"])
+            if not df.is_file():
+                raise Failed(f"{b['dockerfile']} is not in the repository.")
+        elif b["type"] in ("auto", "dockerfile"):
+            df = next((src / n for n in ("Dockerfile", "Containerfile") if (src / n).is_file()), None)
+            if df:
+                df = inside(src, df.name)
+                log(f"Building with the {df.name} from the repository")
+            elif b["type"] == "dockerfile":
+                raise Failed("There is no Dockerfile in that folder.")
+        args = b.get("args", [])
+        if not df:
+            text, extra = recipe(src, b, args, log)
+            for n, t in extra.items():
+                (src / n).unlink(missing_ok=True)
+                (src / n).write_text(t)
+            if not (src / ".dockerignore").exists() and not (src / ".containerignore").exists():
+                (src / ".containerignore").write_text("node_modules\n.env\n.env.*\n")
+            df = work / "Containerfile"
+            df.write_text(text)
+        tag = f"localhost/obx-{spec['id'][:12]}:{jid[:12]}"
+        log("Building. The first time takes longest")
+        with Vars({k: c["env"][k] for k in args if k in c["env"]}, "build-arg") as v:
+            log.stream(["podman", "build", "--pull=newer", "--layers", "--format", "docker", "--label", f"obuntu.resource={spec['id']}", "-t", tag, "-f", str(df), *v.args, str(src)], "Building", env=v.env)
+        result["image"] = tag
+        return tag
+
+    def prune_images(self, rid):
+        r = podman("images", "--sort", "created", "--format", "{{.Repository}}:{{.Tag}}", f"localhost/obx-{rid[:12]}", check=False)
+        for img in r.stdout.split()[KEEP_IMAGES:]:
+            podman("rmi", img, check=False)
+        podman("image", "prune", "-f", "--filter", f"label=obuntu.resource={rid}", check=False, timeout=300)   # only ours: others may use this Podman too
+
+    def need(self, rid):
+        x = self.data.get(rid)
+        if not x:
+            raise Failed("This is not on the server yet. Deploy it first.")
+        return x
+
+    def start(self, job, log):
+        x = self.need(job["spec"]["id"])
+        podman("start", *x["containers"], timeout=180)
+        x["desired"] = "running"
+        self.save()
+        self.proxy(log)
+        c = next(c for c in job["spec"]["containers"] if c["main"])
+        self.wait_ready(x["main"], c, log)
+        self.reload()
+
+    def stop(self, job, log):
+        x = self.need(job["spec"]["id"])
+        x["desired"] = "stopped"
+        self.save()
+        self.reload()
+        podman("stop", "-t", "20", *x["containers"], timeout=240)
+        log("Stopped")
+
+    def restart(self, job, log):
+        x = self.need(job["spec"]["id"])
+        podman("restart", "-t", "20", *x["containers"], timeout=240)
+        x["desired"] = "running"
+        self.save()
+        self.wait_ready(x["main"], next(c for c in job["spec"]["containers"] if c["main"]), log)
+        self.reload()
+        log("Restarted")
+
+    def remove(self, job, log):
+        rid = job["spec"]["id"]
+        ids = podman("ps", "-aq", "--filter", f"label=obuntu.resource={rid}").stdout.split()
+        if ids:
+            podman("rm", "-f", "-t", "15", *ids, timeout=240)
+        with self.lock:
+            x = self.data.pop(rid, None)
+        self.save()
+        if x and x.get("routes"):
+            self.reload()
+        if job.get("delete_data"):
+            for v in podman("volume", "ls", "-q", "--filter", f"label=obuntu.resource={rid}").stdout.split():
+                podman("volume", "rm", v)
+            shutil.rmtree(STATE / "backups" / rid, ignore_errors=True)
+        for img in podman("images", "--format", "{{.Repository}}:{{.Tag}}", f"localhost/obx-{rid[:12]}", check=False).stdout.split():
+            podman("rmi", "-f", img, check=False)
+        net = job["spec"]["network"]
+        if not any(y["network"] == net for y in self.data.values()):
+            podman("network", "disconnect", net, PROXY, check=False)
+            podman("network", "rm", net, check=False)
+        log("Removed")
+
+    def logs(self, job, log):
+        x = self.need(job["spec"]["id"])
+        for name in x["containers"]:
+            if len(x["containers"]) > 1:
+                log(f"── {name.split('-')[-3]} ──")
+            r = subprocess.run(["podman", "logs", "--timestamps", "--tail", str(int(job.get("lines", 400))), name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=60)
+            for line in r.stdout.splitlines():
+                log(line)
+
+    # ----- backups -----
+    DUMP = {"postgres": ["sh", "-c", 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"'],
+            "mariadb": ["sh", "-c", 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -uroot --single-transaction --routines --triggers --databases "$MARIADB_DATABASE"'],
+            "mongodb": ["sh", "-c", 'mongodump --quiet --archive --gzip -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin']}
+    LOAD = {"postgres": ["sh", "-c", 'pg_restore --clean --if-exists --no-owner --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+            "mariadb": ["sh", "-c", 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot'],
+            "mongodb": ["sh", "-c", 'mongorestore --quiet --archive --gzip --drop -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin']}
+
+    def dump(self, spec, name, log):
+        rid, x = spec["id"], self.need(spec["id"])
+        d = STATE / "backups" / rid
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cmd = self.DUMP.get(spec.get("engine"))
+        path = d / (name + (".dump" if cmd else ".tar"))
+        part = d / ".part"
+        try:
+            if cmd:
+                with open(os.open(part, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb") as f:
+                    r = subprocess.run(["podman", "exec", x["main"], *cmd], stdout=f, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=6 * 3600)
+                if r.returncode:
+                    raise Failed("The database refused the backup: " + r.stderr.decode(errors="replace").strip()[-300:])
+            else:
+                vols = [(c, v["name"]) for c in spec["containers"] for v in c.get("volumes", [])]
+                if not vols:
+                    raise Failed("This app has no storage of its own, so there is nothing to back up.")
+                running = x.get("desired") == "running"
+                if running:
+                    log("Pausing it for a moment, so the copy is complete")
+                    podman("stop", "-t", "20", *x["containers"], timeout=240)
+                try:
+                    with tarfile.open(part, "w") as tar:
+                        os.chmod(part, 0o600)
+                        for _, v in vols:
+                            one = d / f".{v}.tar"
+                            try:
+                                podman("volume", "export", "-o", str(one), self.volume(rid, v), timeout=6 * 3600)
+                                tar.add(one, arcname=f"{v}.tar")
+                            finally:
+                                one.unlink(missing_ok=True)
+                finally:
+                    if running:
+                        podman("start", *x["containers"], timeout=180)
+            os.replace(part, path)
+        finally:
+            part.unlink(missing_ok=True)
+        if not path.stat().st_size:
+            path.unlink()
+            raise Failed("The backup came out empty, so it was thrown away.")
+        return path
+
+    def backup(self, job, log):
+        spec = job["spec"]
+        path = self.dump(spec, time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{job['id'][:6]}", log)
+        for pattern, keep in (("2*", int(spec.get("backup_keep", 7))), ("before-restore-*", 2)):
+            for old in sorted(path.parent.glob(pattern), reverse=True)[keep:]:
+                old.unlink()
+        log(f"Backup ready: {path.stat().st_size / 1e6:.1f} MB")
+        return {"file": path.name, "size": path.stat().st_size}
+
+    def restore(self, job, log):
+        spec, rid = job["spec"], job["spec"]["id"]
+        x = self.need(rid)
+        if not re.fullmatch(r"[0-9A-Za-z.-]+", job["file"]):
+            raise Failed("That is not a backup.")
+        path = STATE / "backups" / rid / job["file"]
+        if not path.is_file():
+            raise Failed("That backup is no longer on the server.")
+        log("First making a copy of how it is now")
+        now = self.dump(spec, time.strftime("before-restore-%Y%m%d-%H%M%S", time.gmtime()), log)
+        log(f"Kept as {now.name}")
+        cmd = self.LOAD.get(spec.get("engine"))
+        if cmd:
+            with open(path, "rb") as f:
+                r = subprocess.run(["podman", "exec", "-i", x["main"], *cmd], stdin=f, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=6 * 3600)
+            if r.returncode:
+                raise Failed("The database refused the backup: " + r.stderr.decode(errors="replace").strip()[-300:])
+        else:
+            self.fill_volumes(spec, path)
+        log("Restored")
+
+    def fill_volumes(self, spec, path):
+        """Replace the contents of every storage folder with those in the backup, keeping the containers."""
+        rid, x = spec["id"], self.need(spec["id"])
+        podman("stop", "-t", "20", *x["containers"], timeout=240)
+        try:
+            with tarfile.open(path) as tar:
+                for m in tar.getmembers():
+                    v = m.name.removesuffix(".tar")
+                    if not re.fullmatch(r"[a-z0-9-]+", v):
+                        continue
+                    vol = self.volume(rid, v)
+                    podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", "-v", f"{vol}:/v", PROXY_IMAGE, "-c", "find /v -mindepth 1 -delete", timeout=3600)
+                    one = path.parent / f".{v}.tar"
+                    try:
+                        with open(one, "wb") as f:
+                            shutil.copyfileobj(tar.extractfile(m), f)
+                        podman("volume", "import", vol, str(one), timeout=6 * 3600)
+                    finally:
+                        one.unlink(missing_ok=True)
+        finally:
+            podman("start", *x["containers"], timeout=180)
+
+    # ----- how everything is doing -----
+    def report(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.seen_at < 8:
+            return self.seen
+        r = podman("ps", "-a", "--filter", "label=obuntu.resource", "--format", "json", check=False, timeout=60)
+        if r.returncode:
+            return self.seen
+        by = {}
+        for c in json.loads(r.stdout or "[]"):
+            by.setdefault(c["Labels"]["obuntu.resource"], {})[c["Names"][0]] = c
+        if self.data and now - self.stats_at > 30:
+            s = podman("stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsageBytes}}", check=False, timeout=60)
+            self.stats = {}
+            for line in s.stdout.splitlines():
+                f = line.split("\t")
+                if len(f) == 3:
+                    self.stats[f[0]] = (float(f[1].rstrip("%") or 0), size_of(f[2].split("/")[0]))
+            self.stats_at = now
+        out = []
+        for rid, x in list(self.data.items()):
+            cs = [by.get(rid, {}).get(n) for n in x["containers"]]
+            up = [c and c["State"] == "running" for c in cs]
+            state = "running" if all(up) else "stopped" if x["desired"] == "stopped" else "failed"
+            note = "" if state != "failed" else "It keeps stopping. Look at the logs." if any(cs) else "Its container is gone. Deploy it again."
+            out.append({"id": rid, "state": state, "note": note, "cpu_pct": round(sum(self.stats.get(n, (0, 0))[0] for n in x["containers"]), 1), "mem": sum(self.stats.get(n, (0, 0))[1] for n in x["containers"])})
+        self.seen, self.seen_at = out, now
+        return out
+
+    def after_boot(self):
+        for x in list(self.data.values()):
+            if x["desired"] == "running":
+                podman("start", *x["containers"], check=False, timeout=180)
+        if self.data:
+            try:
+                self.proxy()
+                for net in {x["network"] for x in self.data.values()}:
+                    self.join_proxy(net)
+                self.reload()
+            except (Failed, OSError, subprocess.SubprocessError) as e:
+                self.proxy_error = str(e)[:120]
+                print(e, file=sys.stderr)
+
+    def work(self, job):
+        log, ok, err, result, before = Log(self.cloud, job), False, "", {}, None
+        rid = job["spec"]["id"]
+        try:
+            def go():
+                nonlocal result, before
+                before = self.data.get(rid)
+                result = getattr(self, job["kind"])(job, log) or {}
+            if job["kind"] == "logs":
+                go()
+            else:
+                with self.res_lock(rid):
+                    go()
+            ok = True
+        except Cancelled:
+            err = "Stopped by you"
+            log(err)
+        except Failed as e:
+            err = str(e)
+            log("✗ " + err)
+        except Exception as e:                            # never let one job end the service
+            err = f"Something went wrong on the server ({type(e).__name__})"
+            log("✗ " + err)
+            print(f"{job['kind']}: {type(e).__name__}: {e}", file=sys.stderr)
+        log.close()
+        body = {"ok": ok, "error": err, "result": result, "old_still_runs": bool(before and before.get("desired") == "running")}
+        for n in range(30):
+            try:
+                self.cloud.post(f"/v1/agent/jobs/{job['id']}/done", body)
+                break
+            except (OSError, ValueError) as e:
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 404):
+                    break
+                time.sleep(min(30, 2 + n * 2))
+        self.seen_at = 0
+        self.busy.pop(job["lane"], None)
+
+
+def size_of(t):
+    m = re.match(r"\s*([\d.]+)\s*([kMGT]?)(i?)B", t)
+    return int(float(m[1]) * (1024 if m[3] else 1000) ** " kMGT".index(m[2] or " ")) if m else 0
+
+
+def main_loop():
+    if not CONFIG.exists():
+        sys.exit("This server has not joined Obuntu Cloud yet.")
+    cfg = json.loads(CONFIG.read_text())
+    for d in ("builds", "backups", "proxy"):
+        (STATE / d).mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(STATE / "builds", ignore_errors=True)
+    cfg["podman"] = podman("--version", check=False).stdout.strip().removeprefix("podman version ")
+    if not has_dns():
+        sys.exit("aardvark-dns is missing: sudo apt install aardvark-dns")
+    cloud = Cloud(cfg["url"], cfg["token"])
+    host = Host(cfg, cloud)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stopping.set())
+    host.after_boot()
+    fresh, fails = True, 0
+    print(f"obuntu-deployd {VERSION}: connected to {cfg['url']}", flush=True)
+    while not stopping.is_set():
+        try:
+            f = facts(cfg)
+            if host.proxy_error:
+                f["proxy_error"] = host.proxy_error
+            r = cloud.post("/v1/agent/poll", {"facts": f, "fresh": fresh, "resources": host.report(), "lanes": [x for x in ("build", "data", "quick") if x not in host.busy]})
+            fresh, fails = False, 0
+            for job in r.get("jobs", []):
+                host.busy[job["lane"]] = t = threading.Thread(target=host.work, args=(job,), daemon=True)
+                t.start()
+            wait = float(r.get("wait", 6))
+        except urllib.error.HTTPError as e:
+            fails += 1
+            wait = 300 if e.code == 401 else min(60, 3 * fails)
+            print("This server was removed in Obuntu Cloud." if e.code == 401 else f"Cloud answered {e.code}", file=sys.stderr, flush=True)
+        except (OSError, ValueError, Failed, subprocess.SubprocessError) as e:
+            fails += 1
+            wait = min(60, 3 * fails)
+            print(f"No contact: {e}", file=sys.stderr, flush=True)
+        stopping.wait(wait * random.uniform(0.9, 1.1))
+    for t in list(host.busy.values()):                    # a build is cut off; Cloud marks it as failed on the next start
+        t.join(3)
+
+
+def join(a):
+    if CONFIG.exists() and not a.again:
+        sys.exit("This server has already joined. Use --again to join with a new code.")
+    if not shutil.which("podman") or not shutil.which("git"):
+        sys.exit("podman and git are needed: sudo apt install podman git aardvark-dns nftables")
+    if not has_dns():
+        sys.exit("aardvark-dns is needed, so that apps can find each other: sudo apt install aardvark-dns")
+    cfg = {"url": check_url(a.url, a.allow_http).rstrip("/"), "http_port": a.http_port, "https_port": a.https_port}
+    cfg["podman"] = podman("--version").stdout.strip().removeprefix("podman version ")
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        r = Cloud(cfg["url"]).post("/v1/agent/join", {"code": a.code, "facts": facts(cfg)})
+    except urllib.error.HTTPError as e:
+        try:
+            sys.exit(json.loads(e.read()).get("message") or f"Cloud refused the code ({e.code}).")
+        except ValueError:
+            sys.exit(f"Cloud answered {e.code}.")
+    except OSError as e:
+        sys.exit(f"Can't reach {cfg['url']}: {e}")
+    write_private(CONFIG, json.dumps({**cfg, "token": r["token"], "server_id": r["server_id"]}))
+    print(f"This server is now {r['name']} in Obuntu Cloud.")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(prog="obuntu-deployd")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    j = sub.add_parser("join")
+    j.add_argument("--url", required=True)
+    j.add_argument("--code", required=True)
+    j.add_argument("--http-port", type=int, default=80)
+    j.add_argument("--https-port", type=int, default=443)
+    j.add_argument("--allow-http", action="store_true")
+    j.add_argument("--again", action="store_true")
+    sub.add_parser("run")
+    a = p.parse_args()
+    join(a) if a.cmd == "join" else main_loop()

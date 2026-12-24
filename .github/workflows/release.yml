@@ -53,14 +53,14 @@ jobs:
           VER: ${{ steps.deb.outputs.ver }}
         run: |
           DEB="build/debs/obuntu-console_${VER}_all.deb"
-          NOTES="Self-hosted Obuntu Enterprise Center (\`obuntu-console_${VER}_all.deb\`, \`Architecture: all\`) for Ubuntu 26.04 LTS and the signed \`obuntu.dev\` APT repository."
+          NOTES="Self-hosted Obuntu Cloud (\`obuntu-console_${VER}_all.deb\`, \`Architecture: all\`) for Ubuntu 26.04 LTS and the signed \`obuntu.dev\` APT repository."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" --clobber "${DEB}" build/debs/SHA256SUMS
-            gh release edit "${TAG}" --title "Obuntu Cloud & Enterprise Center ${TAG}" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "Obuntu Cloud ${TAG}" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" "${DEB}" build/debs/SHA256SUMS \
               --target "${GITHUB_SHA}" \
-              --title "Obuntu Cloud & Enterprise Center ${TAG}" \
+              --title "Obuntu Cloud ${TAG}" \
               --notes "${NOTES}" \
               --latest
           fi

@@ -1,0 +1,156 @@
+// Deploy: servers, projects, apps and their jobs. The real API against SQLite, with a pretend server program.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { fullImage, slugify } from "../src/deploy.ts";
+import { makeWorld, newTenant, ISS, type World } from "./helpers.ts";
+import { randomId } from "../src/crypto.ts";
+
+async function setup(name = "Example Ltd", sub = "owner1", w?: World, ip = "203.0.113.7") {
+  w ??= await makeWorld();
+  const t = await newTenant(w, name, sub), a = (m: string, p: string, b?: unknown, who = t.tok) => w!.api(m, "/v1/deploy" + p, who, b, { "x-obuntu-tenant": t.id });
+  const s = (await a("POST", "/servers", { name: "One" })).data;
+  const j = await w.api("POST", "/v1/agent/join", null, { code: s.code, facts: { os: "Ubuntu", cpus: 4, evil: "x" } }, { "cf-connecting-ip": ip });
+  assert.equal(j.status, 201, JSON.stringify(j.data));
+  const agent = (p: string, b: unknown = {}) => w!.api("POST", "/v1/agent" + p, j.data.token, b);
+  const p = (await a("POST", "/projects", { name: "Shop" })).data;
+  return { w, t, a, agent, server: s.id as string, code: s.code as string, token: j.data.token as string, env: p.env_id as string, project: p.id as string };
+}
+type S = Awaited<ReturnType<typeof setup>>;
+const app = (s: S, over: Record<string, unknown> = {}) => s.a("POST", "/resources", { kind: "app", env_id: s.env, server_id: s.server, name: "Web", source: { type: "image", image: "nginx" }, ...over });
+const poll = async (s: S, more = {}) => (await s.agent("/poll", { lanes: ["build", "data", "quick"], ...more })).data.jobs as any[];
+async function addAdmin(s: S, sub: string, role: string) {
+  await s.w.db.prepare("INSERT INTO admins (id, tenant_id, issuer, sub, email, role, created_at) VALUES (?,?,?,?,?,?,?)").bind(randomId(), s.t.id, ISS, sub, `${sub}@example.com`, role, Date.now()).run();
+  return s.w.admin(sub);
+}
+
+test("deploy: a server joins once, gets a web address, and only its hashed token is stored", async () => {
+  const s = await setup();
+  assert.equal((await s.w.api("POST", "/v1/agent/join", null, { code: s.code })).status, 403, "a code works once");
+  assert.equal((await s.w.api("POST", "/v1/agent/poll", "obs_" + "0".repeat(32) + "_" + "0".repeat(48), {})).status, 401);
+  const o = (await s.a("GET", "")).data;
+  assert.equal(o.servers[0].domain, "203-0-113-7.sslip.io");
+  assert.equal(o.servers[0].facts.evil, undefined, "unknown facts are dropped");
+  const row = s.w.db.raw.prepare("SELECT * FROM deploy_servers").get() as Record<string, unknown>;
+  assert.ok(!JSON.stringify(row).includes(s.token) && !JSON.stringify(row).includes(s.code));
+  // an expired code
+  const n = (await s.a("POST", "/servers", { name: "Two" })).data; s.w.clock.now += 3_700_000;
+  assert.equal((await s.w.api("POST", "/v1/agent/join", null, { code: n.code })).status, 403);
+});
+
+test("deploy: from form to running, with log, hidden secrets and rollback", async () => {
+  const s = await setup();
+  const db = (await s.a("POST", "/resources", { kind: "database", env_id: s.env, server_id: s.server, name: "Main DB", template: "postgres" })).data;
+  const r = (await app(s, { vars: [{ name: "DATABASE_URL", value: "{{main-db.URL}}" }, { name: "API_KEY", value: "very-secret-1", secret: true }] })).data;
+  assert.deepEqual(r.domains, ["web.203-0-113-7.sslip.io"]);
+  const jobs = await poll(s); assert.equal(jobs.length, 1, "one build at a time");
+  assert.equal(jobs[0].spec.engine, "postgres");
+  const pw = jobs[0].spec.containers[0].env.POSTGRES_PASSWORD; assert.match(pw, /^[A-Za-z0-9]{24}$/); assert.ok(jobs[0].mask.includes(pw));
+  await s.agent(`/jobs/${jobs[0].id}/done`, { ok: true });
+  const [j] = await poll(s);
+  assert.equal(j.spec.containers[0].image, "docker.io/library/nginx:latest");
+  assert.equal(j.spec.containers[0].env.DATABASE_URL, `postgres://app:${pw}@main-db:5432/app`);
+  assert.equal(j.spec.network, (jobs[0] as any).spec.network, "same environment, same network");
+  await s.agent(`/jobs/${j.id}/log`, { seq: 0, text: "Hello\nWorld" });
+  await s.agent(`/jobs/${j.id}/log`, { seq: 0, text: "again" });
+  assert.equal((await s.a("GET", `/jobs/${j.id}`)).data.log[0].text, "Hello\nWorld", "a repeated chunk is ignored");
+  await s.agent(`/jobs/${j.id}/done`, { ok: true, result: { image: "docker.io/library/nginx@sha256:" + "a".repeat(64), evil: 1 } });
+  let d = (await s.a("GET", `/resources/${r.id}`)).data;
+  assert.equal(d.state, "running"); assert.equal(d.vars.find((v: any) => v.name === "API_KEY").value, null);
+  assert.ok(!JSON.stringify(d).includes("very-secret-1"));
+  assert.ok(!JSON.stringify(s.w.db.raw.prepare("SELECT * FROM deploy_jobs").all()).includes(pw) && !JSON.stringify(s.w.db.raw.prepare("SELECT * FROM deploy_resources").all()).includes("very-secret-1"), "encrypted at rest");
+  // secrets survive a save that leaves them alone, and looking at them is written down
+  assert.equal((await s.a("PUT", `/resources/${r.id}/vars`, { vars: [{ name: "API_KEY", value: null, secret: true }] })).status, 200);
+  assert.equal((await s.a("GET", `/resources/${r.id}/secrets`)).data.vars.API_KEY, "very-secret-1");
+  assert.ok((await s.w.api("GET", "/v1/audit", s.t.tok)).data.events.some((e: any) => e.action === "deploy.secrets.view"));
+  // a failing release keeps the old one online
+  await s.a("POST", `/resources/${r.id}/actions`, { action: "deploy" });
+  const [f] = await poll(s); await s.agent(`/jobs/${f.id}/done`, { ok: false, error: "No answer", old_still_runs: true });
+  d = (await s.a("GET", `/resources/${r.id}`)).data; assert.equal(d.state, "running"); assert.match(d.state_note, /still running/);
+  await s.a("POST", `/resources/${r.id}/actions`, { action: "rollback", job: j.id });
+  const [b] = await poll(s); assert.match(b.spec.containers[0].image, /@sha256:a+/); assert.equal(b.kind, "deploy");
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "rollback", job: f.id })).status, 400, "a failed one can't come back");
+  void db;
+});
+
+test("deploy: organisations never see or touch each other's things", async () => {
+  const a = await setup(), b = await setup("Other Ltd", "owner2", a.w);
+  const r = (await app(a)).data;
+  for (const [m, p, body] of [["GET", `/resources/${r.id}`], ["PATCH", `/resources/${r.id}`, { name: "x" }], ["GET", `/resources/${r.id}/secrets`], ["DELETE", `/resources/${r.id}`, { confirm: "Web" }], ["POST", `/resources/${r.id}/actions`, { action: "stop" }], ["GET", `/jobs/${r.job_id}`], ["DELETE", `/servers/${a.server}`], ["DELETE", `/projects/${a.project}`]] as [string, string, unknown?][])
+    assert.equal((await b.a(m, p, body)).status, 404, `${m} ${p}`);
+  assert.equal((await b.a("POST", "/resources", { kind: "app", env_id: b.env, server_id: a.server, name: "x", source: { type: "image", image: "nginx" } })).status, 404, "another organisation's server");
+  assert.equal((await b.a("POST", "/resources", { kind: "app", env_id: a.env, server_id: b.server, name: "x", source: { type: "image", image: "nginx" } })).status, 404);
+  assert.deepEqual((await b.a("GET", "")).data.resources, []);
+  assert.deepEqual(await poll(b), [], "a server only gets its own work");
+  assert.equal((await b.agent(`/jobs/${r.job_id}/log`, { seq: 0, text: "x" })).status, 404);
+  assert.equal((await b.agent(`/jobs/${r.job_id}/done`, { ok: true })).status, 404);
+  await b.agent("/poll", { resources: [{ id: r.id, state: "failed" }] });
+  assert.equal((await a.a("GET", `/resources/${r.id}`)).data.state, "starting");
+});
+
+test("deploy: roles", async () => {
+  const s = await setup(), r = (await app(s)).data, help = await addAdmin(s, "help1", "helpdesk"), aud = await addAdmin(s, "aud1", "auditor");
+  assert.equal((await s.a("GET", `/resources/${r.id}`, undefined, aud)).status, 200);
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "restart" }, aud)).status, 403);
+  assert.equal((await s.a("GET", `/jobs/${r.job_id}`, undefined, aud)).status, 403, "logs can hold private data");
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "restart" }, help)).status, 202);
+  for (const [m, p, b] of [["GET", `/resources/${r.id}/secrets`], ["PATCH", `/resources/${r.id}`, {}], ["PUT", `/resources/${r.id}/vars`, { vars: [] }], ["DELETE", `/resources/${r.id}`, { confirm: "Web" }], ["POST", "/servers", { name: "x" }], ["POST", `/resources/${r.id}/actions`, { action: "restore" }]] as [string, string, unknown?][])
+    assert.equal((await s.a(m, p, b, help)).status, 403, `${m} ${p}`);
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "constructor" })).status, 400);
+});
+
+test("deploy: a push deploys only when it is signed, on the right branch, and wanted", async () => {
+  const s = await setup();
+  const r = (await app(s, { source: { type: "git", url: "github.com/you/app", branch: "main" }, git_token: "ghp_abcdef" })).data;
+  const key = (await s.a("GET", `/resources/${r.id}/secrets`)).data.hook_secret, d = (await s.a("GET", `/resources/${r.id}`)).data;
+  assert.equal(d.config.source.url, "https://github.com/you/app"); assert.ok(d.has_git_token && !JSON.stringify(d).includes("ghp_"));
+  const push = (ref: string, h: (b: string) => Record<string, string>) => { const b = { ref, head_commit: { message: "Fix it\nmore" } }; return s.w.api("POST", d.hook_path, null, b, h(JSON.stringify(b))); };
+  const sig = (b: string) => ({ "x-hub-signature-256": "sha256=" + createHmac("sha256", key).update(b).digest("hex") });
+  assert.equal((await push("refs/heads/main", () => ({}))).status, 401);
+  assert.equal((await push("refs/heads/main", () => ({ "x-hub-signature-256": "sha256=" + "0".repeat(64) }))).status, 401);
+  assert.equal((await push("refs/heads/other", sig)).data.deployed, false);
+  assert.equal((await push("refs/heads/main", sig)).data.deployed, true);
+  assert.equal((await push("refs/heads/main", () => ({ "x-gitlab-token": key }))).data.deployed, true);
+  assert.equal((await s.a("GET", `/resources/${r.id}`)).data.jobs.filter((j: any) => j.state === "queued").length, 1, "waiting pushes are merged into one");
+  await s.a("PATCH", `/resources/${r.id}`, { autodeploy: false });
+  assert.equal((await push("refs/heads/main", sig)).data.deployed, false);
+  assert.equal((await s.w.api("POST", `/v1/hooks/${"0".repeat(32)}/${r.id}`, null, {})).status, 404);
+});
+
+test("deploy: settings are checked", async () => {
+  const s = await setup();
+  assert.equal(fullImage("nginx"), "docker.io/library/nginx:latest"); assert.equal(fullImage("you/app:1"), "docker.io/you/app:1"); assert.equal(fullImage("ghcr.io/you/app"), "ghcr.io/you/app:latest"); assert.equal(fullImage("localhost:5000/a"), "localhost:5000/a:latest");
+  for (const i of ["", "--privileged", "a b", "x;y", "$(id)", "../x"]) assert.throws(() => fullImage(i), /not valid/, i);
+  assert.equal(slugify("  My Shop! 2 "), "my-shop-2"); assert.equal(slugify("123"), "app");
+  for (const url of ["file:///etc", "ssh://x/y", "git@github.com:a/b", "https://user:pw@h/x", "--upload-pack=x", "http://h/x", "ext::sh"]) assert.equal((await app(s, { source: { type: "git", url } })).status, 400, url);
+  for (const branch of ["--x", "a..b", "a b"]) assert.equal((await app(s, { source: { type: "git", url: "https://h/x", branch } })).status, 400, branch);
+  for (const b of [{ volumes: [{ path: "/a/../../etc" }] }, { volumes: [{ path: "rel" }] }, { port: 0 }, { port: "x" }, { domains: ["no space.com"] }, { domains: ["{evil}"] }, { vars: [{ name: "A-B", value: "" }] }, { vars: [{ name: "X", value: "{{nothing.URL}}" }] }, { health_path: "x" }, { source: { type: "git", url: "https://h/x", dir: "../.." } }]) assert.equal((await app(s, b)).status, 400, JSON.stringify(b));
+  assert.equal((await s.a("GET", "")).data.resources.length, 0, "nothing half-made is left");
+  assert.equal((await app(s, { domains: ["shop.example.com"] })).status, 201);
+  assert.equal((await app(s, { domains: ["https://SHOP.example.com/"] })).status, 409, "an address belongs to one app");
+  assert.equal((await app(s)).data.slug, "web-2");
+});
+
+test("deploy: removing, lost servers, automatic backups and stuck jobs", async () => {
+  const s = await setup();
+  s.t.tok = await s.w.idp.token({ sub: "owner1", email: "owner1@example.com", email_verified: true }, { exp: Math.floor(Date.now() / 1000) + 9 * 86400 });
+  const r = (await s.a("POST", "/resources", { kind: "database", env_id: s.env, server_id: s.server, name: "DB", template: "valkey" })).data;
+  const [j] = await poll(s); await s.agent(`/jobs/${j.id}/done`, { ok: true });
+  s.w.clock.now += 25 * 3_600_000;
+  const [b] = await poll(s); assert.equal(b.kind, "backup"); assert.equal(b.spec.backup_keep, 7);
+  await s.agent(`/jobs/${b.id}/done`, { ok: true, result: { file: "20270101-000000-abc.tar", size: 10 } });
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "restore", job: b.id })).status, 400, "needs the name");
+  assert.equal((await s.a("POST", `/resources/${r.id}/actions`, { action: "restore", job: b.id, confirm: "DB" })).status, 202);
+  const [x] = await poll(s); assert.equal(x.file, "20270101-000000-abc.tar");
+  s.w.clock.now += 21 * 60_000; await poll(s);
+  assert.equal((await s.a("GET", `/jobs/${x.id}`)).data.state, "failed", "a job that goes quiet is given up");
+  assert.equal((await s.a("DELETE", `/servers/${s.server}`)).status, 409);
+  assert.equal((await s.a("DELETE", `/resources/${r.id}`, { confirm: "nope" })).status, 400);
+  assert.equal((await s.a("DELETE", `/resources/${r.id}`, { confirm: "DB", delete_data: true })).data.removed, false);
+  const [k] = await poll(s); assert.equal(k.kind, "remove"); assert.equal(k.delete_data, true); await s.agent(`/jobs/${k.id}/done`, { ok: true });
+  assert.equal((await s.a("GET", `/resources/${r.id}`)).status, 404);
+  assert.equal((s.w.db.raw.prepare("SELECT COUNT(*) AS n FROM deploy_jobs").get() as { n: number }).n, 0);
+  const lost = (await app(s)).data; assert.equal((await s.a("DELETE", `/resources/${lost.id}`, { confirm: "Web", forget: true })).data.removed, true);
+  assert.equal((await s.a("DELETE", `/servers/${s.server}`)).status, 200);
+  assert.equal((await s.agent("/poll")).status, 401, "a removed server is locked out");
+});

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Set up the self-hosted Obuntu Enterprise Center on this computer.
+# Set up the self-hosted Obuntu Cloud on this computer.
 #   sudo ./selfhost/obuntu-console-setup --org "Example Ltd" --public-url https://console.example.com \
-#        (--directory-realm CORP.EXAMPLE | --oidc-issuer URL --oidc-client-id ID --owner-email you@example.com)
+#        (--owner-email you@example.com | --directory-realm CORP.EXAMPLE | --oidc-issuer URL --oidc-client-id ID --owner-email you@example.com)
+# With only --owner-email you get a link to choose a password: no other sign-in system is needed.
 # Needs Node.js 22.18 or newer (it runs the TypeScript directly). Idempotent: safe to run again.
 # --prefix DIR installs under DIR without creating users or touching systemd (used by the tests).
 set -euo pipefail
@@ -16,7 +17,7 @@ else
   echo "cannot locate obuntu-console files" >&2; exit 1
 fi
 org="" url="" realm="" issuer="" client="" owner="" prefix="" listen="127.0.0.1" port="8787" dry=0
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --org) org="$2"; shift 2 ;; --public-url) url="$2"; shift 2 ;; --directory-realm) realm="$2"; shift 2 ;;
@@ -28,8 +29,8 @@ done
 [ -n "$org" ] && [ -n "$url" ] || usage
 [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+(/)?$ ]] || { echo "--public-url must look like https://console.example.com" >&2; exit 2; }
 [[ "$org" != *$'\n'* && "$org" != *'<'* ]] || { echo "the organisation name is not valid" >&2; exit 2; }
-if [ -z "$realm" ] && { [ -z "$issuer" ] || [ -z "$client" ]; }; then
-  echo "choose a sign-in: --directory-realm REALM, or --oidc-issuer URL with --oidc-client-id ID" >&2; exit 2
+if { [ -n "$issuer" ] && [ -z "$client" ]; } || { [ -z "$realm" ] && [ -z "$issuer" ] && [ -z "$owner" ]; }; then
+  echo "choose a sign-in: --owner-email YOU for a password, --directory-realm REALM, or --oidc-issuer URL with --oidc-client-id ID" >&2; exit 2
 fi
 [ -z "$realm" ] || [[ "$realm" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "the realm is not valid" >&2; exit 2; }
 if [ "$dry" = 1 ]; then
@@ -58,7 +59,7 @@ env_file="$etc/console.env"
 if [ ! -e "$env_file" ]; then
   old_umask="$(umask)"; umask 0137
   {
-    echo "# Obuntu Enterprise Center (self-hosted). Written by obuntu-console-setup; safe to edit."
+    echo "# Obuntu Cloud (self-hosted). Written by obuntu-console-setup; safe to edit."
     echo "OBUNTU_CONSOLE_DB=/var/lib/obuntu-console/console.db"
     echo "OBUNTU_CONSOLE_MASTER_KEY_FILE=/var/lib/obuntu-console/master.key"
     echo "PUBLIC_URL=${url%/}"
@@ -77,15 +78,19 @@ fi
 
 # data: key file, organisation, first owner (OIDC only; with a directory the groups decide)
 node_args=(--db "$state/console.db" --key-file "$state/master.key" --org "$org")
-[ -n "$owner" ] && [ -n "$issuer" ] && node_args+=(--owner-email "$owner" --issuer "$issuer")
-node "$app/selfhost/setup.ts" "${node_args[@]}"
+[ -n "$owner" ] && node_args+=(--owner-email "$owner")
+[ -n "$owner" ] && [ -n "$issuer" ] && node_args+=(--issuer "$issuer")
+made="$(node "$app/selfhost/setup.ts" "${node_args[@]}")"
+echo "$made" | sed 's/,"invite":"[^"]*"//'
+invite="$(sed -n 's/.*"invite":"\([A-Za-z0-9_-]*\)".*/\1/p' <<<"$made")"
 [ "$real" = 1 ] && chown -R obuntu-console:obuntu-console "$state"
 
 if [ "$real" = 1 ]; then
   install -m 0644 "$src/selfhost/obuntu-console.service" /etc/systemd/system/obuntu-console.service
   systemctl daemon-reload
   systemctl enable --now obuntu-console.service
-  echo "Obuntu Enterprise Center is running on ${listen}:${port}. Put HTTPS in front of it, then open ${url%/}"
+  echo "Obuntu Cloud is running on ${listen}:${port}. Put HTTPS in front of it, then open ${url%/}"
+  [ -z "$invite" ] || echo "Choose your password here (works once, for a day): ${url%/}/#/invite/$invite"
 else
   mkdir -p "$prefix/etc/systemd/system"
   install -m 0644 "$src/selfhost/obuntu-console.service" "$prefix/etc/systemd/system/obuntu-console.service"

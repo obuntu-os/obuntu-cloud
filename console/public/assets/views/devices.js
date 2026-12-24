@@ -1,120 +1,67 @@
-import { h, field, table, pill, stat, dot, tag, ts, toast, clear, plural, download, card, kv, seg, drawer, icon, btn, empty, when } from "../dom.js";
+import { h, field, stat, dot, tag, ts, toast, clear, plural, download, table, kv, icon, btn, when } from "../dom.js";
 import { api } from "../api.js";
-export const title = "Devices & inventory";
-export const subtitle = "Every enrolled computer, its hardware trust, identity and security posture.";
+import { act, ask, input, select } from "./deploy-ui.js";
+export const title = "Computers";
 const up = (s) => String(s || "").toUpperCase();
-const ceKind = (s) => (s = up(s), s === "PASS" ? "ok" : s === "FAIL" ? "bad" : s === "WARN" ? "warn" : "");
-const ceText = (s) => (s = up(s), s === "PASS" ? "Passing" : s === "FAIL" ? "Failing" : s === "WARN" ? "Warnings" : "No report");
-const keyBadge = (d) => h("span", { class: "badge" + (d.key_type === "tpm2" ? " ok" : "") }, icon(d.key_type === "tpm2" ? "chip" : "key"), d.key_type === "tpm2" ? "TPM 2.0" : "Software");
-const idBadge = (d) => h("span", { class: "badge" + (d.identity_mode === "directory" ? " info" : "") }, icon(d.identity_mode === "directory" ? "org" : "users"), d.identity_mode === "directory" ? `Directory${d.directory_realm ? " · " + d.directory_realm : ""}` : "Local");
+const KIND = { PASS: ["ok", "Good"], WARN: ["warn", "Could be better"], FAIL: ["bad", "Needs work"] };
+export const health = (d) => KIND[up(d.ce_status)] || ["", "No report yet"];
+const st = ([k, t]) => h("span", { class: "state " + (k === "warn" ? "" : k) }, t);
+/** What every computer page shows when none has joined yet. */
+export const noneYet = (app, what) => h("div", { class: "blank" }, h("h2", {}, "No computers yet"), h("p", {}, what), app.can("joincode.create") ? h("a", { class: "btn primary", href: "#/join" }, icon("plus"), "Add a computer") : null);
 
-export async function view(app, arg) {
-  if (arg) return h("div", {}, h("p", {}, h("a", { class: "back", href: "#/devices" }, "← All computers")), await inspector(app, arg, true));
-  const devs = await app.data.devices();
-  const filt = { ring: "", posture: "" };
-  const q = h("input", { type: "search", placeholder: "Search hostname, OS, group…", "aria-label": "Search computers" });
-  const st = h("select", { "aria-label": "Status" }, [["", "All statuses"], ["active", "Joined"], ["revoked", "Removed"]].map(([v, t]) => h("option", { value: v }, t)));
-  const grp = h("select", { "aria-label": "Group" }, [h("option", { value: "" }, "All groups"), ...[...new Set(devs.flatMap((d) => d.groups))].sort().map((g) => h("option", { value: g }, g))]);
-  const rings = [...new Set([...Object.keys(app.tenant.rings || {}), ...devs.map((d) => d.ring)])];
-  const ringSeg = seg([["", "All"], ...rings.map((r) => [r, r[0].toUpperCase() + r.slice(1)])], "", (v) => { filt.ring = v; draw(); }, "Ring");
-  const postureSel = h("select", { "aria-label": "Posture" }, [["", "Any posture"], ["PASS", "Passing"], ["WARN", "Warnings"], ["FAIL", "Failing"], ["unknown", "No report"]].map(([v, t]) => h("option", { value: v }, t)));
-  postureSel.addEventListener("change", () => { filt.posture = postureSel.value; draw(); });
-  const picked = new Set();
-  const list = h("div", {}), bulk = h("div", { class: "bulk" }), count = h("span", { class: "count-l", role: "status" });
-  let shownRows = devs;
-  const open = (d) => openInspector(app, d.id);
+export async function view(app, id) {
+  if (id) return one(app, id);
+  const devs = await app.data.devices(), live = devs.filter((d) => d.status === "active");
+  if (!devs.length) return noneYet(app, "Manage the Obuntu computers people in your organisation use: one set of rules, updates in the right order, and a security report. It is separate from the servers your apps run on.");
+  const sec = live.filter((d) => d.security_updates_pending).length, bad = live.filter((d) => up(d.ce_status) === "FAIL").length;
+  app.head({ sub: [plural(live.length, "computer"), bad ? `${bad} need${bad === 1 ? "s" : ""} work` : "none need work", sec ? `${sec} waiting for security updates` : "no security updates waiting"].join(", ") + "." });
+  const q = input({ type: "search", placeholder: "Search by name, group or version", "aria-label": "Search computers" });
+  const show = select({ "aria-label": "Show" }, [["", "All"], ["FAIL", "Needs work"], ["sec", "Security updates waiting"], ["quiet", "No report yet"], ["revoked", "Removed"]], "");
+  const picked = new Set(), list = h("div", {}), bulk = h("div", {});
+  let rows = devs;
   const draw = () => {
-    const needle = q.value.trim().toLowerCase();
-    const rows = devs.filter((d) => (!st.value || d.status === st.value) && (!filt.ring || d.ring === filt.ring) && (!grp.value || d.groups.includes(grp.value))
-      && (!filt.posture || (filt.posture === "unknown" ? !["PASS", "WARN", "FAIL"].includes(up(d.ce_status)) : up(d.ce_status) === filt.posture))
-      && (!needle || [d.hostname, d.os_version, d.ring, d.key_type, d.directory_realm, d.id, ...d.groups].join(" ").toLowerCase().includes(needle)));
-    shownRows = rows;
-    clear(count, `${plural(rows.length, "computer")} of ${devs.length}`);
+    const n = q.value.trim().toLowerCase(), s = show.value;
+    rows = devs.filter((d) => (s === "revoked" ? d.status !== "active" : d.status === "active") && (s !== "FAIL" || up(d.ce_status) === "FAIL") && (s !== "sec" || d.security_updates_pending) && (s !== "quiet" || !KIND[up(d.ce_status)]) && (!n || [d.hostname, d.os_version, d.ring, ...d.groups].join(" ").toLowerCase().includes(n)));
     clear(list, table([
       ...(app.can("device.update") ? [{ head: "", cls: "pick", cell: (d) => h("input", { type: "checkbox", "aria-label": `Select ${d.hostname}`, checked: picked.has(d.id), onchange: (e) => { e.target.checked ? picked.add(d.id) : picked.delete(d.id); drawBulk(); } }) }] : []),
-      { head: "Computer", cell: (d) => h("div", { class: "host-c" }, dot(d.status !== "active" ? "" : ceKind(d.ce_status) || "none", d.status !== "active" ? "Removed" : ceText(d.ce_status)),
-        h("div", {}, h("a", { class: "host", href: `#/devices/${d.id}`, onclick: (e) => { e.preventDefault(); open(d); } }, d.hostname), h("div", { class: "sub mono" }, d.id.slice(0, 12)))), sort: (d) => d.hostname },
-      { head: "OS / kernel", cell: (d) => h("div", {}, d.os_version || "-", h("div", { class: "sub" }, d.status === "active" ? `serial ${d.policy_serial ?? "none"}` : "removed")), sort: (d) => d.os_version || "" },
-      { head: "Ring", cell: (d) => h("span", { class: "ring r-" + d.ring }, d.ring), sort: (d) => d.ring },
-      { head: "Hardware", cell: keyBadge, sort: (d) => d.key_type || "software" },
-      { head: "Identity", cell: idBadge, sort: (d) => d.identity_mode || "" },
-      { head: "Groups", cell: (d) => d.groups.length ? h("span", { class: "tags" }, d.groups.slice(0, 3).map((g) => h("span", { class: "gtag" }, g)), d.groups.length > 3 ? h("span", { class: "sub" }, `+${d.groups.length - 3}`) : null) : h("span", { class: "sub" }, "none") },
-      { head: "Posture", cell: (d) => stat(ceText(d.ce_status), ceKind(d.ce_status)), sort: (d) => d.ce_status },
-      { head: "Updates", num: true, cell: (d) => d.updates_pending == null ? "-" : h("span", {}, String(d.updates_pending), d.security_updates_pending ? h("span", { class: "sec" }, `${d.security_updates_pending} sec`) : null), sort: (d) => d.updates_pending ?? -1 },
-      { head: "Last seen", cell: (d) => ts(d.last_seen), sort: (d) => d.last_seen || "" }], rows, { label: "Computers", empty: "No computers match these filters.", onRow: open }));
+      { head: "Computer", cell: (d) => h("div", {}, h("a", { class: "host", href: `#/devices/${d.id}` }, d.hostname), h("div", { class: "sub" }, d.os_version || "")), sort: (d) => d.hostname },
+      { head: "Security", cell: (d) => d.status !== "active" ? st(["", "Removed"]) : st(health(d)), sort: (d) => d.ce_status || "" },
+      { head: "Updates", cell: (d) => d.security_updates_pending ? h("span", { class: "state bad" }, `${d.security_updates_pending} for security`) : d.updates_pending ? `${d.updates_pending} waiting` : d.updates_pending === 0 ? "Up to date" : "", sort: (d) => d.updates_pending ?? -1 },
+      { head: "Groups", cell: (d) => h("span", { class: "sub" }, d.groups.join(", ") || "none") },
+      { head: "Last seen", cell: (d) => ts(d.last_seen), sort: (d) => d.last_seen || "" }], rows, { label: "Computers", empty: "Nothing matches.", onRow: (d) => app.go("devices/" + d.id) }));
   };
-  const exportCsv = () => {
+  const each = async (fn, done) => { for (const id of picked) await fn(id); app.data.invalidate(); toast(done); app.refresh(); };
+  const drawBulk = () => clear(bulk, picked.size ? h("div", { class: "now" }, h("b", {}, `${picked.size} selected`), h("span", { class: "spacer" }),
+    act("Add to a group", () => { const g = input({ required: true, placeholder: "finance" }); ask({ title: "Add to a group", fields: [field("Group", g)], ok: "Add", onok: () => each((id) => api("PATCH", `/v1/devices/${id}`, { groups: [...new Set([...devs.find((x) => x.id === id).groups, g.value.trim()])] }), "Added") }); }, { cls: "sm" }),
+    act("Change wave", () => { const w = select({}, Object.keys(app.tenant.rings || {}).map((r) => [r, r])); ask({ title: "When do these get changes?", text: "Waves are set up under Updates.", fields: [field("Wave", w)], onok: () => each((id) => api("PATCH", `/v1/devices/${id}`, { ring: w.value }), "Changed") }); }, { cls: "sm" }),
+    btn("Clear", () => { picked.clear(); draw(); drawBulk(); }, { cls: "sm ghost" })) : null);
+  q.addEventListener("input", draw); show.addEventListener("change", draw); draw();
+  app.actions(btn("Export", () => {
     const cell = (v) => { let s = v == null ? "" : String(v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-    const head = ["hostname", "status", "os_version", "ring", "key_type", "identity_mode", "directory_realm", "groups", "ce_status", "updates_pending", "security_updates_pending", "last_seen"];
-    const lines = [head, ...shownRows.map((d) => [d.hostname, d.status, d.os_version, d.ring, d.key_type, d.identity_mode, d.directory_realm, d.groups.join(" "), d.ce_status, d.updates_pending, d.security_updates_pending, d.last_seen])];
-    download("obuntu-devices.csv", "text/csv", lines.map((r) => r.map(cell).join(",")).join("\n") + "\n");
-  };
-  const drawBulk = () => {
-    if (!app.can("device.update")) return clear(bulk);
-    const ringTo = h("select", { "aria-label": "Move to ring" }, Object.keys(app.tenant.rings || {}).map((r) => h("option", { value: r }, r)));
-    const grpTo = h("input", { type: "text", placeholder: "group name", "aria-label": "Group to add" });
-    const each = async (fn, done) => { try { await Promise.all([...picked].map((id) => fn(id))); app.data.invalidate(); toast(done); app.refresh(); } catch (e) { toast(e.message, true); } };
-    clear(bulk, h("span", { class: "bulk-n" }, `${picked.size} selected`),
-      btn("Select shown", () => { for (const d of shownRows) picked.add(d.id); draw(); drawBulk(); }, { cls: "ghost sm" }),
-      picked.size ? btn("Clear", () => { picked.clear(); draw(); drawBulk(); }, { cls: "ghost sm" }) : null,
-      h("span", { class: "sep", "aria-hidden": "true" }),
-      ringTo, btn("Move to ring", () => each((id) => api("PATCH", `/v1/devices/${id}`, { ring: ringTo.value }), "Ring changed"), { cls: "sm", disabled: !picked.size }),
-      grpTo, btn("Add to group", () => each(async (id) => {
-        const d = devs.find((x) => x.id === id); await api("PATCH", `/v1/devices/${id}`, { groups: [...new Set([...d.groups, grpTo.value.trim()])] }); }, "Group added"), { cls: "sm", disabled: !picked.size }));
-  };
-  q.addEventListener("input", draw); st.addEventListener("change", draw); grp.addEventListener("change", draw);
-  draw(); drawBulk();
-  app.actions(btn("Export CSV", exportCsv, { icon: "download" }), app.can("joincode.create") ? h("a", { class: "btn primary", href: "#/join" }, icon("plus"), "Enrol computer") : null);
-  return h("div", { class: "stack-y" },
-    h("section", { class: "card grid-card" },
-      h("div", { class: "toolbar" }, h("div", { class: "search" }, icon("search"), q), ringSeg, postureSel, grp, st, h("span", { class: "spacer" }), count),
-      bulk, list));
+    const cols = ["hostname", "status", "os_version", "ring", "key_type", "identity_mode", "directory_realm", "groups", "ce_status", "updates_pending", "security_updates_pending", "last_seen"];
+    download("obuntu-computers.csv", "text/csv", [cols, ...rows.map((d) => cols.map((c) => c === "groups" ? d.groups.join(" ") : d[c]))].map((r) => r.map(cell).join(",")).join("\n") + "\n");
+  }, { cls: "ghost" }), app.can("joincode.create") ? h("a", { class: "btn primary", href: "#/join" }, icon("plus"), "Add a computer") : null);
+  return h("div", { class: "stack-y" }, h("div", { class: "row" }, h("div", { class: "grow" }, q), show), bulk, list);
 }
 
-async function openInspector(app, id) {
-  const d0 = (await app.data.devices()).find((x) => x.id === id);
-  const body = h("div", {}, h("div", { class: "loading" }, h("span", { class: "spin", "aria-hidden": "true" }), "Loading…"));
-  drawer({ label: `Computer ${d0?.hostname || id}`, title: h("div", { class: "host-c lg" }, dot(ceKind(d0?.ce_status) || "none"), h("div", {}, h("h2", {}, d0?.hostname || id), h("div", { class: "sub mono" }, id))),
-    actions: h("a", { class: "btn sm ghost", href: `#/devices/${id}` }, "Full page"), body });
-  try { clear(body, await inspector(app, id, false)); } catch (e) { clear(body, empty(e.message || "Could not load this computer.")); }
-}
+/** What is wrong when a check fails. */
+const CHECKS = { "CE-01": "Security updates don't come straight from Ubuntu", "CE-02": "Updates don't install by themselves", "CE-03": "Security updates are waiting", "CE-04": "The firewall is off", "CE-05": "Apps are not confined (AppArmor is off)", "CE-06": "Secure Boot is off", "CE-07": "The disk is not encrypted", "CE-08": "Administrator rights work without a password", "AV-01": "Malware protection is off", "OS-01": "Not a genuine Ubuntu base", "SY-01": "A system service has failed", "QL-01": "The vulnerability scanner is not running", "TRIVY-01": "Installed software was not checked for known holes" };
+export const checkName = (id) => CHECKS[id] || id;
 
-/** Device detail: inventory, CE-* checks, pending actions, groups and quick controls. */
-async function inspector(app, id, page) {
-  const [d, actions] = await Promise.all([app.data.device(id), app.can("devices.read") ? app.data.actions().catch(() => []) : []]);
-  const ck = d.checkin || {};
-  const yes = (v) => v === true ? stat("Yes", "ok") : v === false ? stat("No", "bad") : h("span", { class: "sub" }, "unknown");
-  const checks = ck.checks || [];
-  const passN = checks.filter((c) => c.pass).length;
-  const mine = actions.filter((a) => a.device_id === d.id);
-  const ringSel = h("select", { "aria-label": "Ring" }, Object.keys(app.tenant.rings || { standard: 0 }).map((r) => h("option", { value: r, selected: r === d.ring }, r)));
-  const groups = h("input", { type: "text", value: d.groups.join(", "), "aria-label": "Groups" });
-  const STATE = { queued: ["Queued", "info"], delivered: ["Waiting local approval", "warn"], approved_locally: ["Approved at computer", "warn"], declined_locally: ["Declined", ""], completed: ["Completed", "ok"], cancelled: ["Cancelled", ""] };
-  return h("div", { class: "inspector" + (page ? " page-mode" : "") },
-    page ? h("div", { class: "insp-head" }, h("div", { class: "host-c lg" }, dot(ceKind(d.ce_status) || "none"), h("div", {}, h("h2", {}, d.hostname), h("div", { class: "sub mono" }, d.id)))) : null,
-    h("div", { class: "insp-sum" },
-      h("div", {}, h("span", { class: "lbl" }, "Status"), stat(d.status === "active" ? "Joined" : "Removed", d.status === "active" ? "ok" : "")),
-      h("div", {}, h("span", { class: "lbl" }, "Posture"), stat(ceText(d.ce_status), ceKind(d.ce_status))),
-      h("div", {}, h("span", { class: "lbl" }, "Hardware"), keyBadge(d)),
-      h("div", {}, h("span", { class: "lbl" }, "Identity"), idBadge(d))),
-    h("p", { class: "sub" }, `Joined ${when(d.enrolled_at)} · last seen ${when(d.last_seen)}`),
-    h("div", { class: page ? "cols" : "stack-y" },
-      card("Inventory", { icon: "devices" }, kv([
-        ["Obuntu", d.os_version || "-"], ["Kernel", h("span", { class: "mono" }, ck.kernel || "-")], ["Architecture", h("span", { class: "mono" }, ck.arch || "-")],
-        ["Client", h("span", { class: "mono" }, ck.client_version || "-")], ["Policy serial", h("span", { class: "mono" }, String(d.policy_serial ?? "none yet"))], ["Ring", h("span", { class: "ring r-" + d.ring }, d.ring)],
-        ["Updates waiting", d.updates_pending == null ? "-" : `${d.updates_pending} (${d.security_updates_pending ?? 0} security)`],
-        ["Restart needed", yes(ck.reboot_required)], ["Disk encrypted", yes(ck.disk_encrypted)], ["Secure Boot", yes(ck.secure_boot)], ["Firewall", yes(ck.firewall_enabled)]])),
-      card("Security checks", { icon: "compliance", count: checks.length ? `${passN}/${checks.length}` : null, flush: !!checks.length },
-        checks.length ? h("ul", { class: "checks" }, checks.map((c) => h("li", {}, dot(c.pass ? "ok" : "bad"), h("code", { class: "tag" }, c.id), h("span", { class: "spacer" }), stat(c.pass ? "Pass" : "Fail", c.pass ? "ok" : "bad"))))
-          : empty("No report yet."))),
-    card("Pending & recent actions", { icon: "support", count: mine.length || null, flush: !!mine.length },
-      mine.length ? table([{ head: "When", cell: (a) => ts(a.requested_at) }, { head: "Action", cell: (a) => pill(a.kind === "lock" ? "Lock" : "Wipe", a.kind === "lock" ? "info" : "bad") },
-        { head: "Status", cell: (a) => { const [t, k] = STATE[a.state] || [a.state, ""]; return stat(t, k); } }, { head: "By", cell: (a) => a.requested_by }], mine, { label: "Actions for this computer", dense: true })
-        : empty("No remote actions for this computer.")),
-    app.can("device.update") && d.status === "active" ? card("Ring & groups", { icon: "layers" },
-      h("div", { class: "form-row" }, field("Update ring", ringSel), field("Groups", groups, "separate with commas")),
-      h("div", { class: "row end" }, btn("Save", async () => {
-        try { await api("PATCH", `/v1/devices/${id}`, { ring: ringSel.value, groups: groups.value.split(",").map((x) => x.trim()).filter(Boolean) }); app.data.invalidate(); toast("Saved"); document.querySelectorAll?.("dialog.drawer").forEach((x) => { x.close?.(); x.remove?.(); }); app.refresh(); } catch (e) { toast(e.message, true); }
-      }, { cls: "primary" }))) : d.groups.length ? card("Groups", { icon: "users" }, h("span", { class: "tags" }, d.groups.map((g) => h("span", { class: "gtag" }, g)))) : null,
-    d.status === "active" && app.can("device.lock") ? h("div", { class: "row" }, h("a", { class: "btn", href: `#/support/${id}`, onclick: () => document.querySelectorAll?.("dialog.drawer").forEach((x) => { x.close?.(); x.remove?.(); }) }, icon("support"), "Remote support…")) : null);
+async function one(app, id) {
+  const [d, actions] = await Promise.all([app.data.device(id), app.data.actions().catch(() => [])]);
+  const ck = d.checkin || {}, checks = ck.checks || [], failed = checks.filter((c) => !c.pass), mine = actions.filter((a) => a.device_id === d.id), live = d.status === "active";
+  const yes = (v, good = true) => v === undefined || v === null ? "Not reported" : v ? "Yes" : good ? h("span", { class: "state bad" }, "No") : "No";
+  app.head({ title: d.hostname, back: ["devices", "Computers"], state: st(live ? health(d) : ["", "Removed"]), sub: `Joined ${when(d.enrolled_at)}, last seen ${when(d.last_seen)}` });
+  const ring = select({}, Object.keys(app.tenant.rings || { standard: 0 }).map((r) => [r, r]), d.ring), groups = input({ value: d.groups.join(", "), placeholder: "finance, laptops" });
+  if (live) app.actions(app.can("device.lock") ? h("a", { class: "btn", href: `#/support/${id}` }, "Lock or wipe") : null, app.can("device.revoke") ? act("Remove", () => { const n = input({ required: true });
+    ask({ title: `Remove ${d.hostname}?`, text: "It stops getting rules and can only come back with a new code. Rules it already has stay until it leaves.", fields: [field(`Type ${d.hostname} to confirm`, n)], ok: "Remove", danger: true, onok: async () => { if (n.value !== d.hostname) throw new Error("That is not the name."); await api("DELETE", `/v1/devices/${id}`); app.data.invalidate(); toast("Removed"); app.go("devices"); } }); }, { cls: "ghost" }) : null);
+  return h("div", { class: "stack-y wide" },
+    h("section", {}, h("h2", { class: "sec-h" }, "Security"), checks.length ? [h("p", { class: "muted" }, failed.length ? `${checks.length - failed.length} of ${checks.length} checks are good. These are not:` : `All ${checks.length} checks are good.`),
+      failed.length ? h("ul", { class: "rows" }, failed.map((c) => h("li", {}, h("div", { class: "rowlink still" }, h("span", { class: "state bad" }), h("span", { class: "row-main" }, h("b", {}, checkName(c.id))), tag(c.id))))) : null] : h("p", { class: "muted" }, "It has not sent a report yet. That happens within an hour of joining.")),
+    h("section", {}, h("h2", { class: "sec-h" }, "Details"), kv([["Version", d.os_version || "Not reported"], ["Updates waiting", d.updates_pending == null ? "Not reported" : d.updates_pending ? `${d.updates_pending}, ${d.security_updates_pending ?? 0} for security` : "None"], ["Restart needed", yes(ck.reboot_required, false)], ["Disk encrypted", yes(ck.disk_encrypted)], ["Secure Boot", yes(ck.secure_boot)], ["Firewall", yes(ck.firewall_enabled)],
+      ["Rules in force", d.policy_serial ? `Version ${d.policy_serial}` : "None yet"], ["People sign in with", d.identity_mode === "directory" ? `The directory ${d.directory_realm || ""}` : "An account on the computer"], ["Identity key", d.key_type === "tpm2" ? "In the security chip (TPM 2.0)" : "On disk"]])),
+    app.can("device.update") && live ? h("section", { class: "form" }, h("h2", { class: "sec-h" }, "Groups and wave"), h("div", { class: "form-grid" }, field("Groups", groups, "Separate with commas. A group can have its own rules."), field("Wave", ring, "Decides when it gets changes.")),
+      h("div", { class: "row" }, act("Save", async () => { await api("PATCH", `/v1/devices/${id}`, { ring: ring.value, groups: groups.value.split(",").map((x) => x.trim()).filter(Boolean) }); app.data.invalidate(); toast("Saved"); app.refresh(); }, { cls: "primary" }))) : null,
+    mine.length ? h("section", {}, h("h2", { class: "sec-h" }, "Requests"), h("ul", { class: "rows" }, mine.map((a) => h("li", {}, h("div", { class: "rowlink still" }, h("span", { class: "row-main" }, h("b", {}, a.kind === "lock" ? "Lock the screen" : "Wipe"), h("span", { class: "sub" }, a.requested_by, " · ", ts(a.requested_at))), stat(a.state.replace(/_/g, " "))))))) : null);
 }

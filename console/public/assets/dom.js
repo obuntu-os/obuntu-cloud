@@ -36,6 +36,10 @@ export function svg(tag, attrs, ...kids) {
 // 16x16 geometric icons, 1.5px stroke. Each is a list of [tag, attributes].
 const P = (d) => ["path", { d }];
 const ICONS = {
+  home: [P("M2.25 7.25 8 2.25l5.75 5v6a.75.75 0 0 1-.75.75H9.75v-4h-3.5v4H3a.75.75 0 0 1-.75-.75Z")],
+  projects: [P("M1.75 4.25a1 1 0 0 1 1-1h3.4l1.6 1.75h5.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z")],
+  servers: [["rect", { x: 2, y: 2.25, width: 12, height: 5, rx: 1.25 }], ["rect", { x: 2, y: 8.75, width: 12, height: 5, rx: 1.25 }], P("M4.75 4.75h.01M4.75 11.25h.01M8 4.75h3.25M8 11.25h3.25")],
+  back: [P("M10 3.75 5.75 8 10 12.25")],
   overview: [P("M1.75 8.5h2.5l2-5 3.5 9 2-4h2.5")],
   platform: [["rect", { x: 2, y: 2, width: 12, height: 4.5, rx: 1 }], ["rect", { x: 2, y: 9.5, width: 12, height: 4.5, rx: 1 }], P("M5 4.25h.01M5 11.75h.01")],
   devices: [["rect", { x: 1.75, y: 2.25, width: 12.5, height: 8.75, rx: 1.5 }], P("M5.5 13.75h5M8 11v2.75")],

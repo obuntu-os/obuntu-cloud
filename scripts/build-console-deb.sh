@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the self-hosted Obuntu Enterprise Center (`obuntu-console`) into an Architecture: all
+# Package the self-hosted Obuntu Cloud (`obuntu-console`) into an Architecture: all
 # .deb for the GPG-signed obuntu.dev APT repository (`sudo apt install obuntu-console`).
 # Usage: scripts/build-console-deb.sh [version] [out-dir]
 set -euo pipefail
@@ -54,10 +54,10 @@ Maintainer: Obuntu <security@obuntu.local>
 Depends: adduser
 Recommends: nodejs (>= 22.18), ldap-utils
 Homepage: https://github.com/obuntu-os/obuntu-cloud
-Description: Self-hosted Obuntu Enterprise Center web console and device API
- Optional self-hosted fleet management, signed policy distribution, Cyber
- Essentials Plus compliance evidence archive, SIEM webhooks, and SCIM 2.0
- provisioning server for Obuntu PCs and Obuntu Directory (Samba AD) servers.
+Description: Self-hosted Obuntu Cloud web console and device API
+ Run apps, databases and ready-made services on your own servers, and manage
+ Obuntu computers: signed rules, updates in waves, a security report, SIEM
+ webhooks and SCIM 2.0.
  .
  Installing this package does not enable or expose any network service until
  an administrator runs: sudo obuntu-console-setup --org ...
