@@ -189,6 +189,14 @@ def shell(cmd):
     return json.dumps(["sh", "-c", cmd])
 
 
+def start_line(cmd):
+    """The app itself must replace the shell, so that it is told to stop; steps before it (a && b) still run first."""
+    *before, last = cmd.split("&&")
+    if re.search(r"[;|&()]", cmd.replace("&&", "")) or not last.strip() or re.match(r"\s*(exec|cd|export|\w+=)\b", last):
+        return shell(cmd)
+    return shell("&&".join([*before, (" " if before else "") + "exec " + last.strip()]))
+
+
 STATIC_CADDY = """:{$PORT:80} {
 	root * /srv
 	encode gzip
@@ -228,12 +236,13 @@ def recipe(src, b, args, log):
         log(f"Found a Node.js app ({pm}, Node {node})")
         head = f"FROM docker.io/library/node:{node}-alpine{{}}\nWORKDIR /app\nENV CI=1\n{argl}COPY . .\nRUN {shell(install)}\n" + (f"RUN {shell(build)}\n" if build else "")
         if b.get("type") == "static" or (build and not start and "start" not in scripts):
-            guess = pub or next((d for d in ("dist", "build", "out", "public") if d in json.dumps(scripts)), None) or ("out" if "next" in (pkg.get("dependencies") or {}) else "dist")
-            log(f"It has no start command, so the built folder /{guess} is served as a website")
-            return static(f"/app/{guess}/", head.format(" AS build"), spa=True)
+            log("It has no start command, so the folder it builds is served as a website")
+            look = f'"{pub}"' if pub else "dist build out dist/*/browser dist/* .output/public public ."
+            pick = f'for d in {look}; do if [ -f "$d/index.html" ]; then echo "Serving $d"; cp -r "$d" /obuntu-site; exit 0; fi; done; echo "The build made no index.html in {pub or "the usual folders"}. Fill in the built website folder in Settings."; exit 1'
+            return static("/obuntu-site/", head.format(" AS build") + f"RUN {shell(pick)}\n", spa=True)
         if not start and "start" not in scripts:
             raise Failed('package.json has no "start" script. Add one, or fill in the start command in Settings.')
-        return head.format("") + f"ENV NODE_ENV=production HOST=0.0.0.0 HOSTNAME=0.0.0.0\nCMD {shell('exec ' + start if start else f'exec {pm} start')}\n", {}
+        return head.format("") + f"ENV NODE_ENV=production HOST=0.0.0.0 HOSTNAME=0.0.0.0\nCMD {start_line(start or f'{pm} start')}\n", {}
     if has("requirements.txt") or has("pyproject.toml"):
         log("Found a Python app")
         if not start and has("Procfile"):
@@ -246,11 +255,11 @@ def recipe(src, b, args, log):
             start = f"python {f}"
         dep = "pip install --no-cache-dir -r requirements.txt" if has("requirements.txt") else "pip install --no-cache-dir ."
         return (f"FROM docker.io/library/python:3.13-slim\nWORKDIR /app\nENV PYTHONUNBUFFERED=1 HOST=0.0.0.0\n{argl}COPY . .\nRUN {shell(dep)}\n"
-                + (f"RUN {shell(build)}\n" if build else "") + f"CMD {shell('exec ' + start)}\n"), {}
+                + (f"RUN {shell(build)}\n" if build else "") + f"CMD {start_line(start)}\n"), {}
     if has("go.mod"):
         log("Found a Go app")
         return (f"FROM docker.io/library/golang:1-alpine AS build\nWORKDIR /app\nENV CGO_ENABLED=0 GOTOOLCHAIN=auto\n{argl}COPY . .\nRUN {shell(build or 'go build -o /out/app .')}\n"
-                f"FROM docker.io/library/alpine:3\nRUN apk add --no-cache ca-certificates tzdata\nWORKDIR /app\nCOPY --from=build /app /app\nCOPY --from=build /out/app /usr/local/bin/app\nCMD {shell('exec ' + (start or 'app'))}\n"), {}
+                f"FROM docker.io/library/alpine:3\nRUN apk add --no-cache ca-certificates tzdata\nWORKDIR /app\nCOPY --from=build /app /app\nCOPY --from=build /out/app /usr/local/bin/app\nCMD {start_line(start or 'app')}\n"), {}
     if has("index.html") or (pub and inside(src, pub, "index.html").exists()):
         log("Found a website without a build step")
         return static((pub or ".") + "/")
