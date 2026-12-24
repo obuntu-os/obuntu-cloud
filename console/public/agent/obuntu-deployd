@@ -8,7 +8,7 @@ State: $OBUNTU_DEPLOYD_STATE (default /var/lib/obuntu-deployd).
     obuntu-deployd join --url https://cloud.example.com --code obj_...
     obuntu-deployd run
 """
-import argparse, json, os, pathlib, platform, random, re, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, json, os, pathlib, platform, random, re, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
 VERSION = "1.0"
@@ -269,6 +269,122 @@ def recipe(src, b, args, log):
 RISKY = re.compile(r"^(PATH|HOME|USER|TMPDIR|SHELL|LD_.*|XDG_.*|CONTAINERS?_.*|DOCKER_.*|PODMAN_.*|BUILDAH_.*|STORAGE_.*|SSL_.*|.*_PROXY|.*_proxy|GO.*|NOTIFY_SOCKET|LISTEN_.*|DBUS_.*)$")
 
 
+# ---------- Compose files ----------
+IGNORED = {"container_name", "restart", "healthcheck", "labels", "logging", "stop_grace_period", "stop_signal", "init", "hostname", "networks", "pull_policy", "platform", "tty", "stdin_open", "deploy", "expose", "ports", "depends_on", "profiles", "env_file"}
+USED = {"image", "environment", "volumes", "command", "entrypoint", "mem_limit"}
+
+
+def fill(text, env):
+    """$NAME, ${NAME}, ${NAME:-default}, ${NAME-default}, ${NAME:?message} and $$ as Compose does."""
+    def one(m):
+        if m[0] == "$$":
+            return "$"
+        name, op, rest = m["plain"] or m["name"], m["op"] or "", m["rest"] or ""
+        v = env.get(name)
+        if op.startswith(":"):
+            v = v or None
+        if v is None and op.endswith("?"):
+            raise Failed(f"The Compose file needs the variable {name}. Add it under Variables." + (f" ({rest[:100]})" if rest else ""))
+        return v if v is not None else rest if op.endswith("-") else ""
+    return re.sub(r"\$\$|\$(?P<plain>[A-Za-z_]\w*)|\$\{(?P<name>[A-Za-z_]\w*)(?:(?P<op>:?[-?])(?P<rest>[^}]*))?\}", one, text)
+
+
+def from_compose(c, log=lambda *_: None):
+    """The parts of a Compose file as containers. Only what cannot reach outside its own container is accepted."""
+    try:
+        import yaml
+    except ImportError:
+        raise Failed("This server can't read Compose files yet: sudo apt install python3-yaml")
+
+    class Loader(yaml.SafeLoader):                        # as Compose reads it: only true and false are yes-or-no values; on, off, yes and no are words
+        pass
+    Loader.yaml_implicit_resolvers = {k: [(t, r) for t, r in v if t != "tag:yaml.org,2002:bool"] for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+    Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+    try:
+        doc = yaml.load(c["text"], Loader)
+    except yaml.YAMLError as e:
+        raise Failed("The Compose file is not valid: " + str(e).replace("\n", " ")[:200])
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(services, dict) or not services or len(services) > 30:
+        raise Failed("The Compose file has no services.")
+    walk = lambda x: fill(x, c["vars"]) if isinstance(x, str) else [walk(y) for y in x] if isinstance(x, list) else {str(k): walk(v) for k, v in x.items()} if isinstance(x, dict) else x
+    out, ports, needs = {}, {}, {}
+    for name, s in services.items():
+        name = str(name)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", name) or not isinstance(s, dict):
+            raise Failed(f"The part {name[:40]} is not valid.")
+        s = walk(s)
+        if s.get("profiles"):
+            log(f"{name} only runs with a profile, so it is left out")
+            continue
+        if "build" in s and "image" not in s:
+            raise Failed(f"{name} is built from source. Use a ready image here, or deploy it from its Git repository.")
+        if s.get("env_file"):
+            log(f"{name}: env_file is not used. Put those values under Variables")
+        no = sorted(set(s) - IGNORED - USED - {"build"} - {k for k in s if k.startswith("x-")})
+        no = [k for k in no if s[k] not in (None, False, [], {}, "")]
+        if no:
+            raise Failed(f"{name} uses {', '.join(no)}, which is not possible here, because it would reach outside its own container.")
+        img = str(s.get("image") or "")
+        if not re.fullmatch(r"[a-z0-9][A-Za-z0-9._/:@-]{0,299}", img):
+            raise Failed(f"{name} has no valid image.")
+        first = img.split("/")[0]
+        if "/" not in img:
+            img = "docker.io/library/" + img
+        elif not re.search(r"[.:]", first) or first == "localhost":
+            img = "docker.io/" + img
+        env = s.get("environment") or {}
+        if isinstance(env, list):
+            env = {k: v if eq else c["vars"].get(k, "") for k, eq, v in (str(x).partition("=") for x in env)}
+        env = {str(k): "" if v is None else str(v).lower() if isinstance(v, bool) else str(v) for k, v in env.items()}
+        if any(not re.fullmatch(r"[A-Za-z_][\w.-]*", k) for k in env):
+            raise Failed(f"{name} has a variable with a name that is not valid.")
+        vols = []
+        for v in s.get("volumes") or []:
+            if isinstance(v, dict):
+                kind, src, dst = v.get("type", "volume"), str(v.get("source") or ""), str(v.get("target") or "")
+            else:
+                bits = str(v).split(":")
+                kind, src, dst = "volume", bits[0] if len(bits) > 1 else "", bits[1] if len(bits) > 1 else bits[0]
+            if kind == "tmpfs":
+                continue
+            if kind != "volume" or re.match(r"[./~]", src):
+                raise Failed(f"{name} wants the folder {src or dst} of the server itself. Here an app only gets storage of its own: use a named volume, such as data:{dst}")
+            if not re.fullmatch(r"/[\w./-]{1,200}", dst) or ".." in dst:
+                raise Failed(f"{name} has a storage folder that is not valid: {dst[:60]}")
+            vols.append({"name": re.sub(r"[^a-z0-9-]+", "-", (src or name + dst).lower()).strip("-")[:60], "path": dst})
+        words = lambda x: None if x in (None, "") else shlex.split(x) if isinstance(x, str) else [str(y) for y in x]
+        mem = re.fullmatch(r"(\d+)\s*([mg])b?", str(s.get("mem_limit") or "").lower())
+        out[name] = {"name": name.lower().replace("_", "-").replace(".", "-"), "alias": name, "main": False, "image": img, "env": env, "volumes": vols, "command": words(s.get("command")), "entrypoint": words(s.get("entrypoint")),
+                     "memory_mb": int(mem[1]) * (1024 if mem[2] == "g" else 1) if mem else None}
+        p = [re.search(r"(\d+)(?:-\d+)?(?:/tcp)?$", str(x.get("target") if isinstance(x, dict) else x)) for x in (s.get("ports") or []) + (s.get("expose") or []) if "/udp" not in str(x)]
+        ports[name], needs[name] = [int(x[1]) for x in p if x], list(s.get("depends_on") or [])
+    if not out:
+        raise Failed("Every part of the Compose file needs a profile, so nothing would run.")
+    main = c.get("main") or next((n for n in out if services[n].get("ports")), None) or next((n for n in out if ports[n]), None)
+    if main not in out:
+        raise Failed(f"There is no part called {main}." if main else "I can't tell which part is the website. Fill in its name and port in Settings.")
+    port = c.get("port") or next(iter(ports[main]), None)
+    if not port:
+        raise Failed(f"I can't tell which port {main} listens on. Fill it in in Settings.")
+    out[main].update(main=True, port=port)
+    order, seen = [], set()
+
+    def visit(n, trail=()):
+        if n in trail:
+            raise Failed(f"{n} depends on itself in the Compose file.")
+        if n in out and n not in seen:
+            for d in needs[n]:
+                visit(str(d), trail + (n,))
+            seen.add(n)
+            order.append(out[n])
+    for n in out:
+        visit(n)
+    if len({x["name"] for x in order}) != len(order):
+        raise Failed("Two parts have nearly the same name. Rename one.")
+    return order
+
+
 class Vars:
     """Hands variables to podman without showing them in the process list."""
     def __init__(self, env, flag):
@@ -303,7 +419,7 @@ class Host:
         self.lock, self.proxy_lock, self.locks = threading.RLock(), threading.Lock(), {}
         self.busy = {}
         self.data = json.loads(DATA.read_text()) if DATA.exists() else {}
-        self.proxy_error, self.stats, self.stats_at, self.seen, self.seen_at = "", {}, 0, [], 0
+        self.proxy_error, self.proxy_at, self.stats, self.stats_at, self.seen, self.seen_at = "", -99.0, {}, 0, [], 0
 
     def save(self):
         with self.lock:
@@ -379,11 +495,16 @@ class Host:
                 podman("volume", "create", "--label", f"obuntu.resource={spec['id']}", vol)
             vols += ["-v", f"{vol}:{v['path']}"]
         alias = [f"alias={spec['slug']}-{c['name']}"] + ([f"alias={spec['slug']}"] if c["main"] else [])
+        nets = ["--network", f"{spec['network']}:{','.join(alias)}"]
+        if spec.get("compose"):                           # its parts know each other by the names in the file, on a network of their own
+            nets += ["--network", f"{spec['own_network']}:alias={c['alias']}"]
         args = ["podman", "run", "-d", "--name", cname, "--label", f"obuntu.resource={spec['id']}", "--label", f"obuntu.part={c['name']}", "--label", f"obuntu.main={int(c['main'])}",
-                "--restart", "unless-stopped", "--network", f"{spec['network']}:{','.join(alias)}", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--restart", "unless-stopped", *nets, "--security-opt", "no-new-privileges", "--pids-limit", "4096",
                 "--log-driver", "k8s-file", "--log-opt", "max-size=20mb", "--pull", "never", *vols]
         if c.get("memory_mb"):
             args += ["--memory", f"{int(c['memory_mb'])}m"]
+        if c.get("entrypoint"):
+            args += ["--entrypoint", json.dumps(c["entrypoint"])]
         with Vars(c.get("env", {}), "env") as v:
             r = run(args + v.args + [image, *(c.get("command") or [])], env=v.env, check=False, timeout=180)
         if r.returncode:
@@ -394,7 +515,7 @@ class Host:
         for line in r.stdout.splitlines():
             log("  " + line)
 
-    def wait_ready(self, cname, c, log):
+    def wait_ready(self, cname, c, log, restarts=2):
         port, path = c.get("port"), c.get("health_path")
         log(f"Waiting until it answers on port {port}" + (f" at {path}" if path else ""))
         end, good = time.monotonic() + START_WAIT, 0
@@ -403,7 +524,7 @@ class Host:
             log.check()
             st = json.loads(podman("inspect", "-f", "{{json .State}}", cname).stdout)
             n = int(podman("inspect", "-f", "{{.RestartCount}}", cname).stdout.strip() or 0)
-            if st["Status"] in ("exited", "dead") or n > 2:
+            if (st["Status"] in ("exited", "dead") and restarts <= 2) or n > restarts:
                 log("It stopped right after starting. Its last lines:")
                 self.tail(cname, log)
                 raise Failed("The app stopped right after starting. The log shows why.")
@@ -423,6 +544,8 @@ class Host:
         old = self.data.get(rid, {})
         old_c = [x for x in old.get("containers", []) if podman("container", "exists", x, check=False).returncode == 0]
         self.network(spec["network"])
+        if spec.get("own_network"):
+            self.network(spec["own_network"])
         self.proxy(log)
         self.join_proxy(spec["network"])
         swap = len(spec["containers"]) > 1 or any(c.get("volumes") for c in spec["containers"])
@@ -438,7 +561,7 @@ class Host:
                 if not c["main"] and c.get("port"):      # the next part needs this one, a database for example
                     self.wait_ready(new[c["name"]], c, log)
             main = next(c for c in spec["containers"] if c["main"])
-            self.wait_ready(new[main["name"]], main, log)
+            self.wait_ready(new[main["name"]], main, log, 12 if spec.get("compose") else 2)      # Compose apps restart until their database is up
             with self.lock:
                 self.data[rid] = {"slug": spec["slug"], "network": spec["network"], "kind": spec["kind"], "containers": list(new.values()), "main": new[main["name"]], "images": images,
                                   "routes": spec["routes"], "upstream": f"{new[main['name']]}:{main['port']}" if spec["kind"] != "database" else None, "desired": "running"}
@@ -561,14 +684,18 @@ class Host:
             raise Failed("This is not on the server yet. Deploy it first.")
         return x
 
+    def running_main(self, job, x):
+        """The main container as it runs now; the settings may have been changed since."""
+        c = next(c for c in job["spec"]["containers"] if c["main"])
+        return {**c, "port": int(x["upstream"].rsplit(":", 1)[1])} if x.get("upstream") else c
+
     def start(self, job, log):
         x = self.need(job["spec"]["id"])
         podman("start", *x["containers"], timeout=180)
         x["desired"] = "running"
         self.save()
         self.proxy(log)
-        c = next(c for c in job["spec"]["containers"] if c["main"])
-        self.wait_ready(x["main"], c, log)
+        self.wait_ready(x["main"], self.running_main(job, x), log)
         self.reload()
 
     def stop(self, job, log):
@@ -584,7 +711,7 @@ class Host:
         podman("restart", "-t", "20", *x["containers"], timeout=240)
         x["desired"] = "running"
         self.save()
-        self.wait_ready(x["main"], next(c for c in job["spec"]["containers"] if c["main"]), log)
+        self.wait_ready(x["main"], self.running_main(job, x), log)
         self.reload()
         log("Restarted")
 
@@ -604,6 +731,8 @@ class Host:
             shutil.rmtree(STATE / "backups" / rid, ignore_errors=True)
         for img in podman("images", "--format", "{{.Repository}}:{{.Tag}}", f"localhost/obx-{rid[:12]}", check=False).stdout.split():
             podman("rmi", "-f", img, check=False)
+        if job["spec"].get("own_network"):
+            podman("network", "rm", job["spec"]["own_network"], check=False)
         net = job["spec"]["network"]
         if not any(y["network"] == net for y in self.data.values()):
             podman("network", "disconnect", net, PROXY, check=False)
@@ -614,7 +743,7 @@ class Host:
         x = self.need(job["spec"]["id"])
         for name in x["containers"]:
             if len(x["containers"]) > 1:
-                log(f"── {name.split('-')[-3]} ──")
+                log(f"── {name[len('obx-' + x['slug'] + '-'):-14]} ──")
             r = subprocess.run(["podman", "logs", "--timestamps", "--tail", str(int(job.get("lines", 400))), name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=60)
             for line in r.stdout.splitlines():
                 log(line)
@@ -641,7 +770,7 @@ class Host:
                 if r.returncode:
                     raise Failed("The database refused the backup: " + r.stderr.decode(errors="replace").strip()[-300:])
             else:
-                vols = [(c, v["name"]) for c in spec["containers"] for v in c.get("volumes", [])]
+                vols = [(None, n) for n in dict.fromkeys(v["name"] for c in spec["containers"] for v in c.get("volumes", []))]     # parts can share one
                 if not vols:
                     raise Failed("This app has no storage of its own, so there is nothing to back up.")
                 running = x.get("desired") == "running"
@@ -722,6 +851,32 @@ class Host:
             podman("start", *x["containers"], timeout=180)
 
     # ----- how everything is doing -----
+    def answers(self):
+        try:
+            socket.create_connection(("127.0.0.1", int(self.cfg.get("http_port", 80))), 3).close()
+            return True
+        except OSError:
+            return False
+
+    def mind_proxy(self):
+        """Apps can run while nobody can reach them: check the web proxy from outside, and start it again when it doesn't answer."""
+        if time.monotonic() - self.proxy_at < 30 or not any(x.get("upstream") for x in self.data.values()) or "build" in self.busy:
+            return
+        self.proxy_at = time.monotonic()
+        if self.answers():
+            self.proxy_error = ""
+            return
+        print("The web proxy does not answer. Starting it again.", file=sys.stderr, flush=True)
+        try:
+            podman("rm", "-f", "-t", "3", "--ignore", PROXY, check=False, timeout=60)
+            self.proxy()
+            for net in {x["network"] for x in self.data.values()}:
+                self.join_proxy(net)
+            time.sleep(1)
+            self.proxy_error = "" if self.answers() else "The web proxy does not answer, so web addresses don't work."
+        except (Failed, OSError, subprocess.SubprocessError) as e:
+            self.proxy_error = str(e)[:120]
+
     def report(self, force=False):
         now = time.monotonic()
         if not force and now - self.seen_at < 8:
@@ -770,7 +925,10 @@ class Host:
         try:
             def go():
                 nonlocal result, before
-                before = self.data.get(rid)
+                before, spec = self.data.get(rid), job["spec"]
+                if spec.get("compose"):
+                    spec["own_network"] = f"obx-c-{rid[:12]}"
+                    spec["containers"] = from_compose(spec["compose"], log) if job["kind"] not in ("remove", "logs", "stop") else []
                 result = getattr(self, job["kind"])(job, log) or {}
             if job["kind"] == "logs":
                 go()
@@ -827,6 +985,7 @@ def main_loop():
     while not stopping.is_set():
         try:
             f = facts(cfg)
+            host.mind_proxy()
             if host.proxy_error:
                 f["proxy_error"] = host.proxy_error
             r = cloud.post("/v1/agent/poll", {"facts": f, "fresh": fresh, "resources": host.report(), "lanes": [x for x in ("build", "data", "quick") if x not in host.busy]})

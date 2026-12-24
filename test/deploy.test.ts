@@ -154,3 +154,15 @@ test("deploy: removing, lost servers, automatic backups and stuck jobs", async (
   assert.equal((await s.a("DELETE", `/servers/${s.server}`)).status, 200);
   assert.equal((await s.agent("/poll")).status, 401, "a removed server is locked out");
 });
+
+test("deploy: a Compose file goes to the server as it is, and only managers can read it back", async () => {
+  const s = await setup(), aud = await addAdmin(s, "aud1", "auditor"), compose = "services:\n  web:\n    image: nginx\n    environment: {PW: inline-secret}\n";
+  const mk = (b: object) => s.a("POST", "/resources", { kind: "service", template: "compose", env_id: s.env, server_id: s.server, name: "Stack", ...b });
+  assert.equal((await mk({ compose: "hello" })).status, 400); assert.equal((await mk({})).status, 400); assert.equal((await mk({ compose, main: "../x" })).status, 400);
+  const r = await mk({ compose, port: 80, vars: [{ name: "PW", value: "long-secret", secret: true }] }); assert.equal(r.status, 201, JSON.stringify(r.data));
+  const [j] = await poll(s); assert.deepEqual(j.spec.compose, { text: compose, port: 80, vars: { PW: "long-secret" } }); assert.deepEqual(j.mask, ["long-secret"]);
+  assert.equal((await s.a("GET", `/resources/${r.data.id}`)).data.compose, compose);
+  for (const p of ["", `/resources/${r.data.id}`]) assert.ok(!JSON.stringify((await s.a("GET", p, undefined, aud)).data).includes("inline-secret"), "a viewer does not see it");
+  await s.agent(`/jobs/${j.id}/done`, { ok: true });
+  assert.equal((await s.a("POST", `/resources/${r.data.id}/actions`, { action: "rollback", job: j.id })).status, 400);
+});

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createArchive } from "../src/archive.ts";
 import { handle } from "../src/index.ts";
 import type { QueueLike, QueueMessageLike } from "../src/types.ts";
-import { processQueueBatch, signWebhookPayload, type QueueJob } from "../src/webhooks.ts";
+import { chatKind, processQueueBatch, sentence, signWebhookPayload, type QueueJob } from "../src/webhooks.ts";
 import { FakeDevice, makeWorld, newCode, newTenant } from "./helpers.ts";
 
 function makeQueue() {
@@ -171,4 +171,24 @@ test("Cloudflare Queues consumer: delivers HMAC-signed SIEM events, retries 5xx,
     body: "{}",
   }), true);
   assert.equal(jcRes.status, 201);
+});
+
+test("chat messages: plain sentences for Discord, Slack and ntfy; their address stays hidden", async () => {
+  const w = await makeWorld({ PUBLIC_URL: "https://cloud.example.com" }), t = await newTenant(w, "Example Ltd", "owner1"), sent: { url: string; init: RequestInit }[] = [];
+  const call = async (m: string, p: string, b?: unknown) => (await handle(new Request("https://cloud.example.com" + p, { method: m, headers: { authorization: `Bearer ${t.tok}`, "content-type": "application/json" }, body: b ? JSON.stringify(b) : undefined }), w.env,
+    { now: w.clock.now, fetchJwks: async () => w.idp.jwks, sendWebhook: async (url, init) => { sent.push({ url, init }); return new Response(null, { status: 204 }); } })).json() as Promise<any>;
+  const ids: string[] = [];
+  for (const url of ["https://discord.com/api/webhooks/1/TOKEN", "https://hooks.slack.com/services/T/B/TOKEN", "https://ntfy.sh/my-topic-TOKEN"]) ids.push((await call("POST", "/v1/webhooks", { name: "Team", url, events: ["deploy.failed"] })).id ?? "none");
+  assert.equal(ids.includes("none"), false);
+  const list = await call("GET", "/v1/webhooks");
+  assert.ok(!JSON.stringify(list).includes("TOKEN"));
+  for (const h of list.webhooks) await call("POST", `/v1/webhooks/${h.id}/test`, {});
+  assert.equal(sent.length, list.webhooks.length); assert.equal(sent.length, 3);
+  for (const { url, init } of sent) {
+    assert.ok(url.includes("TOKEN"), "delivered to the real address"); assert.ok(!("x-obuntu-signature-256" in (init.headers as object)));
+    if (url.includes("discord")) assert.deepEqual(JSON.parse(String(init.body)).allowed_mentions, { parse: [] });
+    assert.match(String(init.body), /arrive here/);
+  }
+  assert.equal(sentence("deploy.failed", "Shop $&", "x"), "❌ Shop $&: the new version did not work");
+  assert.equal(chatKind("https://discord.com.evil.example/api/webhooks/1/x"), null); assert.equal(chatKind("https://example.com"), null);
 });

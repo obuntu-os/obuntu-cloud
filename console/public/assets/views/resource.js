@@ -33,7 +33,7 @@ export async function view(app, id, tab = "overview", jobId) {
           : r.state === "failed" ? banner(r.state_note || "It is not running.", "bad") : !r.server.online ? banner(`${r.server.name} is not reporting, so what you see here may be out of date.`, "bad") : null);
       const c = r.config, src = c.source;
       clear(facts, kv([r.urls.length ? ["Web address", h("div", {}, r.urls.map((u) => h("div", {}, h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace(/^https?:\/\//, "")))))] : null,
-        ["What it is", src?.type === "git" ? h("span", {}, h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, src.url.replace(/^https:\/\//, "")), `, branch ${src.branch}`) : src?.type === "image" ? src.image : `${KIND[r.kind]}: ${c.template}${c.version ? " " + c.version : ""}`],
+        ["What it is", src?.type === "git" ? h("span", {}, h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, src.url.replace(/^https:\/\//, "")), `, branch ${src.branch}`) : src?.type === "image" ? src.image : c.template === "compose" ? "A Compose file" : `${KIND[r.kind]}: ${c.template}${c.version ? " " + c.version : ""}`],
         ["Runs on", h("a", { href: "#/servers/" + r.server_id }, r.server.name)], ["Name for other apps", h("code", {}, r.slug)],
         r.state === "running" && r.stats.mem ? ["Uses now", `${bytes(r.stats.mem)} memory, ${Math.round(r.stats.cpu_pct)}% of a processor core`] : null, ["Last deployed", ts(r.deployed_at)]]));
       const js = r.jobs.filter((x) => x.kind !== "backup").slice(0, 4);
@@ -77,7 +77,7 @@ export async function view(app, id, tab = "overview", jobId) {
     const top = h("div", { class: "job-top" }), end = h("div", {});
     const draw = (x) => clear(top, h("div", { class: "row-main" }, h("h2", {}, x.result.commit_message || x.cause || JOB[x.kind]), h("p", { class: "sub" }, [JOB[x.kind], x.result.commit?.slice(0, 7), "by " + x.actor].filter(Boolean).join(" · "), " · ", ts(x.created_at))),
       active(x) && operate ? act("Stop this", async () => { await api("DELETE", "/v1/deploy/jobs/" + x.id); toast("Stopping"); }, {}) : null,
-      !active(x) && x.kind === "deploy" && x.state === "done" && x.result.image && manage && r.jobs.some((y) => y.kind === "deploy" && y.state === "done" && y.created_at > x.created_at) ? act("Go back to this version", () => ask({ title: "Go back to this version?", text: "It runs again with the variables it had then. Data in databases and storage folders stays as it is now.", ok: "Go back", onok: () => run("rollback", { job: x.id }) }), { cls: "primary" }) : null);
+      !active(x) && x.kind === "deploy" && x.state === "done" && x.result.image && r.config.template !== "compose" && manage && r.jobs.some((y) => y.kind === "deploy" && y.state === "done" && y.created_at > x.created_at) ? act("Go back to this version", () => ask({ title: "Go back to this version?", text: "It runs again with the variables it had then. Data in databases and storage folders stays as it is now.", ok: "Go back", onok: () => run("rollback", { job: x.id }) }), { cls: "primary" }) : null);
     draw(j);
     const done = (x) => { draw(x);
       clear(end, x.state === "done" && x.kind === "deploy" ? h("div", { class: "banner ok" }, icon("check"), h("div", {}, h("b", {}, `${r.name} is online. `), r.urls[0] ? h("a", { href: r.urls[0], target: "_blank", rel: "noopener noreferrer" }, "Open " + r.urls[0].replace(/^https?:\/\//, "")) : null))
@@ -114,8 +114,10 @@ export async function view(app, id, tab = "overview", jobId) {
       build: select({}, [["auto", "Find out by itself"], ["dockerfile", "Dockerfile in the repository"], ["static", "Website without a server part"]], b.type || "auto"), df: input({ value: b.dockerfile || "", placeholder: "Dockerfile" }), bcmd: input({ value: b.build_command || "" }), start: input({ value: b.start_command || "" }), pub: input({ value: b.publish_dir || "", placeholder: "dist" }),
       port: input({ type: "number", min: 1, max: 65535, value: String(c.port || "") }), health: input({ value: c.health_path || "", placeholder: "/health" }), mem: input({ type: "number", min: 64, value: c.memory_mb ? String(c.memory_mb) : "", placeholder: "No limit" }), vols: h("textarea", { rows: 2, spellcheck: "false", placeholder: "/app/data" }) };
     f.domains.value = c.domains.join("\n"); f.vols.value = (c.volumes || []).map((v) => v.path).join("\n");
+    const isC = c.template === "compose", file = h("textarea", { rows: 16, spellcheck: "false" }), part = input({ value: c.main || "", placeholder: "Found by its port" }), cport = input({ type: "number", min: 1, max: 65535, value: c.port ? String(c.port) : "", placeholder: "Found in the file" });
+    file.value = r.compose || "";
     const save = async () => {
-      const o = { name: f.name.value.trim(), memory_mb: f.mem.value ? Number(f.mem.value) : null };
+      const o = isC ? { name: f.name.value.trim(), compose: file.value, main: part.value.trim(), port: cport.value ? Number(cport.value) : null } : { name: f.name.value.trim(), memory_mb: f.mem.value ? Number(f.mem.value) : null };
       if (r.kind !== "database") o.domains = f.domains.value.split(/[\s,]+/).filter(Boolean);
       if (isApp) { o.source = git ? { type: "git", url: f.url.value, branch: f.branch.value, dir: f.dir.value } : { type: "image", image: f.image.value }; o.port = Number(f.port.value); o.health_path = f.health.value.trim();
         if (git) { o.build = { type: f.build.value, dockerfile: f.df.value, build_command: f.bcmd.value, start_command: f.start.value, publish_dir: f.pub.value }; if (f.token.value) o.git_token = f.token.value; }
@@ -126,7 +128,8 @@ export async function view(app, id, tab = "overview", jobId) {
       field("Name", f.name),
       r.kind !== "database" ? field("Web addresses", f.domains, "One on each line. Point the domain to the server first; HTTPS is then arranged for you.") : null,
       git ? [h("h2", { class: "sec-h" }, "Source"), field("Repository", f.url), h("div", { class: "form-grid" }, field("Branch", f.branch), field("Folder", f.dir), field("Access token", f.token)), h("h2", { class: "sec-h" }, "Build"), h("div", { class: "form-grid" }, field("How to build it", f.build), field("Dockerfile", f.df), field("Build command", f.bcmd), field("Start command", f.start), field("Built website folder", f.pub))] : isApp ? field("Image", f.image) : null,
-      h("h2", { class: "sec-h" }, "Running"), h("div", { class: "form-grid" }, isApp ? [field("Port", f.port), field("Health check", f.health, "A page that only works when the app does. A new version goes online only after it answers.")] : null, field("Memory limit in MB", f.mem)),
+      isC ? [field("Compose file", file), h("div", { class: "form-grid" }, field("Which part is the website", part), field("Its port", cport))] : null,
+      isC ? null : h("h2", { class: "sec-h" }, "Running"), isC ? null : h("div", { class: "form-grid" }, isApp ? [field("Port", f.port), field("Health check", f.health, "A page that only works when the app does. A new version goes online only after it answers.")] : null, field("Memory limit in MB", f.mem)),
       isApp ? field("Folders to keep", f.vols, "Files written here survive a new version. An app with storage goes offline for a few seconds while it is replaced.") : null,
       h("div", { class: "row line" }, act("Save and deploy", async () => { await save(); await run("deploy"); }, { cls: "primary" }), act("Only save", async () => { await save(); toast("Saved. It takes effect with the next deployment."); app.refresh(); }))),
     h("section", { class: "danger-zone" }, h("div", {}, h("h2", {}, `Remove ${r.name}`), h("p", { class: "muted" }, "Takes it offline and removes it from the server.")), act("Remove…", () => {

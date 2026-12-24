@@ -14,8 +14,8 @@ export async function view(app, envId, type, tpl) {
   }
   if (!type) return pick(app, cat, here, p, env);
   const db = type === "database" && cat.databases.find((x) => x.id === tpl), svc = type === "service" && cat.services.find((x) => x.id === tpl);
-  if (type === "database" && !db || type === "service" && !svc || !["git", "image", "database", "service"].includes(type)) { app.go(here); return h("p", {}, ""); }
-  app.head({ title: type === "git" ? "From a Git repository" : type === "image" ? "From a container image" : (db || svc).label, sub: (db || svc)?.about || null, back: [here, "Choose something else"] });
+  if (type === "database" && !db || type === "service" && !svc || !["git", "image", "compose", "database", "service"].includes(type)) { app.go(here); return h("p", {}, ""); }
+  app.head({ title: type === "compose" ? "From a Compose file" : type === "git" ? "From a Git repository" : type === "image" ? "From a container image" : (db || svc).label, sub: (db || svc)?.about || null, back: [here, "Choose something else"] });
 
   const err = h("p", { class: "form-err", role: "alert" });
   const name = input({ maxlength: 80, required: true, value: db ? "Database" : svc ? svc.label : "", placeholder: "Webshop" });
@@ -35,12 +35,13 @@ export async function view(app, envId, type, tpl) {
   const advanced = h("details", { class: "more" }, h("summary", {}, "More settings"), h("div", { class: "form-grid" },
     type === "git" ? [field("How to build it", build, "Dockerfile, Node.js, Python, Go and plain websites are recognised."), field("Folder", dir), field("Build command", bcmd), field("Start command", start), field("Built website folder", pub, "Only for a website that is built first.")] : null,
     field("Folder to keep", folder, "Files the app writes here survive a new version. Everything else starts clean.")));
-  const isApp = type === "git" || type === "image";
+  const file = h("textarea", { rows: 14, required: true, spellcheck: "false", placeholder: "services:\n  web:\n    image: nginx\n    ports: [\"80\"]" }), part = input({ placeholder: "Found by its port" }), cport = input({ type: "number", min: 1, max: 65535, placeholder: "Found in the file" });
+  const isCompose = type === "compose", isApp = type === "git" || type === "image";
   const go = h("button", { type: "submit", class: "primary big" }, "Deploy");
   const form = h("form", { class: "form wide", onsubmit: async (e) => {
     e.preventDefault(); clear(err); go.disabled = true;
     try {
-      const b = { env_id: envId, server_id: server.value, name: name.value.trim(), kind: isApp ? "app" : type, template: tpl, version: version?.value };
+      const b = { env_id: envId, server_id: server.value, name: name.value.trim(), kind: isApp ? "app" : isCompose ? "service" : type, template: isCompose ? "compose" : tpl, version: version?.value };
       if (domain.value.trim()) b.domains = domain.value.split(/[\s,]+/).filter(Boolean);
       if (isApp) {
         b.source = type === "git" ? { type, url: url.value.trim(), branch: branch.value.trim(), dir: dir.value.trim() } : { type, image: image.value.trim() };
@@ -48,24 +49,27 @@ export async function view(app, envId, type, tpl) {
         b.port = Number(port.value); b.vars = vars.value();
         if (folder.value.trim()) b.volumes = [{ path: folder.value.trim() }];
       }
+      if (isCompose) { b.compose = file.value; b.main = part.value.trim(); if (cport.value) b.port = Number(cport.value); b.vars = vars.value(); }
       const r = await post("/resources", b);
       app.go(`app/${r.id}/job/${r.job_id}`);
     } catch (x) { clear(err, x.message); go.disabled = false; err.scrollIntoView?.({ block: "nearest" }); }
   } },
   type === "git" ? [field("Repository", url), h("div", { class: "form-grid" }, field("Branch", branch), field("Access token", token, "Stored encrypted. Read-only access is enough."))] : null,
   type === "image" ? field("Image", image) : null,
+  isCompose ? field("Compose file", file, "Each part needs a ready image, and storage as named volumes. Things that reach outside a container are refused, with the reason.") : null,
   h("div", { class: "form-grid" }, field("Name", name), servers.length > 1 ? field("Server", server) : null, version ? field("Version", version) : null),
   isApp ? h("div", { class: "form-grid" }, field("Port the app listens on", port, "The app also gets this as PORT."), field("Web address", domain, "Leave empty to use the one we fill in.")) : null,
+  isCompose ? h("div", { class: "form-grid" }, field("Web address", domain, "Leave empty to use the one we fill in."), field("Which part is the website", part), field("Its port", cport)) : null,
   svc ? field("Web address", domain, svc.https ? "This app only works with HTTPS, so give it a real domain that points to the server." : "Leave empty to use the one we fill in.") : null,
   db ? banner("The password is made for you. Other apps in this environment connect with one click. It is not reachable from the internet, and it is backed up every day.") : null,
-  isApp ? h("section", {}, h("h2", { class: "sec-h" }, "Variables"), vars.el) : null, isApp ? advanced : null, err, h("div", { class: "row" }, go, h("span", { class: "sub" }, `to ${p.name}, ${env.name}`)));
+  isApp || isCompose ? h("section", {}, h("h2", { class: "sec-h" }, "Variables"), isCompose ? h("p", { class: "muted" }, "Filled in where the file says ${NAME}.") : null, vars.el) : null, isApp ? advanced : null, err, h("div", { class: "row" }, go, h("span", { class: "sub" }, `to ${p.name}, ${env.name}`)));
   return form;
 }
 
 function pick(app, cat, here, p, env) {
   app.head({ title: "What do you want to run?", sub: `In ${p.name}, ${env.name}`, back: [`projects/${p.id}/${env.id}`, p.name] });
   const q = input({ type: "search", placeholder: "Search", "aria-label": "Search what to run" }), box = h("div", { class: "stack-y" });
-  const groups = [["Your own app", [["git", "Git repository", "Builds your code, and again after every push", "git"], ["image", "Container image", "Runs an image from Docker Hub, GitHub or your own registry", "image"]]],
+  const groups = [["Your own app", [["git", "Git repository", "Builds your code, and again after every push", "git"], ["image", "Container image", "Runs an image from Docker Hub, GitHub or your own registry", "image"], ["compose", "Compose file", "Several parts that belong together, from a docker-compose.yml", "compose"]]],
     ["Databases", cat.databases.map((x) => ["database/" + x.id, x.label, x.about, "database"])], ["Ready-made apps", cat.services.map((x) => ["service/" + x.id, x.label, x.about, "service"])]];
   const draw = () => { const n = q.value.trim().toLowerCase();
     const hit = groups.map(([g, l]) => [g, l.filter((x) => !n || `${x[1]} ${x[2]}`.toLowerCase().includes(n))]).filter(([, l]) => l.length);
