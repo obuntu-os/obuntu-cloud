@@ -57,6 +57,9 @@ compliance evidence, and remote support).
 9. **Messages** (Activity › Messages): paste a webhook address of Discord, Slack or ntfy. That address is a secret, so it is not shown again.
 10. **Terminal in the browser** (App › Terminal): owners and administrators can run commands inside any running container (`podman exec`, never on
     the host) with working directory tracking, container selection for Compose apps, secret masking, a 60-second limit and full audit logging.
+11. **One app on several servers** (App › Settings): stateless apps (without local storage folders) can run on extra servers in the same
+    organisation. Deploy, restart, start, stop, rollback and remove fan out to every assigned server, and each server reports its own live state
+    and usage independently.
 
 Who can do what: everyone sees apps and servers; help desk deploys, restarts and reads logs; owners and administrators do the rest.
 Whoever can deploy an app can run any program on that server as the user `obuntu-deploy`, so give that role with care and don't put

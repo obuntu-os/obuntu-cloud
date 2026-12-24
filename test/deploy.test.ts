@@ -257,3 +257,59 @@ test("deploy: browser terminal (exec) is manager-only, validated, audited, and t
   assert.ok(!(await s.a("GET", `/resources/${r.id}`)).data.jobs.some((j: any) => j.kind === "exec"));
   assert.ok((await s.w.api("GET", "/v1/audit", s.t.tok)).data.events.some((e: any) => e.action === "deploy.exec"));
 });
+
+test("deploy: one stateless app across several servers fans out deploy, stop, start, scale down and remove", async () => {
+  const s = await setup();
+  const s2row = (await s.a("POST", "/servers", { name: "Two" })).data;
+  const j2 = await s.w.api("POST", "/v1/agent/join", null, { code: s2row.code, facts: { os: "Ubuntu", cpus: 4 } }, { "cf-connecting-ip": "203.0.113.8" });
+  assert.equal(j2.status, 201);
+  const agent2 = (p: string, b: unknown = {}) => s.w.api("POST", "/v1/agent" + p, j2.data.token, b);
+  const poll2 = async (more = {}) => (await agent2("/poll", { lanes: ["build", "data", "quick"], ...more })).data.jobs as any[];
+
+  // refuses multi-server on an app with local volumes or on a database
+  assert.equal((await app(s, { volumes: [{ path: "/data" }], extra_server_ids: [s2row.id] })).status, 400);
+  assert.equal((await s.a("POST", "/resources", { kind: "database", env_id: s.env, server_id: s.server, name: "DB", template: "postgres", extra_server_ids: [s2row.id] })).status, 400);
+
+  // deploy one app to both servers simultaneously
+  const created = await app(s, { name: "Edge", domains: ["edge.example.com"], extra_server_ids: [s2row.id] });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const r = created.data;
+  const [job1] = await poll(s);
+  const [job2] = await poll2();
+  assert.equal(job1.kind, "deploy");
+  assert.equal(job2.kind, "deploy");
+  assert.equal(job1.spec.id, r.id);
+  assert.equal(job2.spec.id, r.id);
+
+  await s.agent(`/jobs/${job1.id}/done`, { ok: true, result: { image: "docker.io/library/nginx@sha256:" + "b".repeat(64) } });
+  await agent2(`/jobs/${job2.id}/done`, { ok: true, result: { image: "docker.io/library/nginx@sha256:" + "b".repeat(64) } });
+  await agent2("/poll", { resources: [{ id: r.id, state: "running", mem: 12_000_000, cpu_pct: 2.5 }] });
+
+  const info = (await s.a("GET", `/resources/${r.id}`)).data;
+  assert.equal(info.state, "running");
+  assert.equal(info.replicas.length, 1);
+  assert.equal(info.replicas[0].server_id, s2row.id);
+  assert.equal(info.replicas[0].state, "running");
+  assert.equal(info.replicas[0].stats.mem, 12_000_000);
+
+  // cannot delete server 2 while it runs a replica
+  assert.equal((await s.a("DELETE", `/servers/${s2row.id}`)).status, 409);
+
+  // stop fans out to both servers
+  await s.a("POST", `/resources/${r.id}/actions`, { action: "stop" });
+  const [st1] = await poll(s); const [st2] = await poll2();
+  assert.equal(st1.kind, "stop"); assert.equal(st2.kind, "stop");
+  await s.agent(`/jobs/${st1.id}/done`, { ok: true });
+  await agent2(`/jobs/${st2.id}/done`, { ok: true });
+  const stopped = (await s.a("GET", `/resources/${r.id}`)).data;
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.replicas[0].state, "stopped");
+
+  // scaling down removes only server 2 via a remove job, leaving primary intact
+  assert.equal((await s.a("PATCH", `/resources/${r.id}`, { extra_server_ids: [] })).status, 200);
+  const [rm2] = await poll2();
+  assert.equal(rm2.kind, "remove");
+  await agent2(`/jobs/${rm2.id}/done`, { ok: true });
+  assert.deepEqual((await s.a("GET", `/resources/${r.id}`)).data.replicas, []);
+  assert.equal((await s.a("DELETE", `/servers/${s2row.id}`)).status, 200);
+});
